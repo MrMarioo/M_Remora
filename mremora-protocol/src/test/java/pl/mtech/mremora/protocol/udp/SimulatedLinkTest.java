@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import pl.mtech.mremora.protocol.udp.SimulatedLink.Config;
 
 /**
@@ -82,15 +83,7 @@ class SimulatedLinkTest {
 
     @Test
     void simTwoMbitConverges() {
-        for (SimulatedLink sim : runAll(c -> {
-            c.rttNanos = 50 * MS;
-            c.bandwidthBps = 2_000_000;
-            c.width = 1920;
-            c.height = 1080;
-            c.bytesPerTile = 1176; // 510 tiles: a 600 KB first frame
-            c.changesPerTick = 10; // ~2.8 Mbit/s of changes: more than the link
-            c.changesUntil = 10 * SECOND;
-        })) {
+        for (SimulatedLink sim : runAll(SimulatedLinkTest::twoMbit)) {
             double secondHalf = sim.stats.sentBps(5 * SECOND, 10 * SECOND);
             assertThat(secondHalf).as(sim.describe() + ", sent %.0f bit/s".formatted(secondHalf))
                     .isLessThanOrEqualTo(2_500_000);
@@ -198,8 +191,10 @@ class SimulatedLinkTest {
      * a backlog that always exceeds the link (about 2 MB a capture, i.e. far beyond the 200 Mbit/s pacer maximum).
      * Variant "timers": only timer deadlines are rounded up to the tick (pumps driven by ACKs and captures are
      * immediate); "all pumps": every pump waits for the next tick.
+     * Opt-in (+8 s): {@code -Dmremora.slowSims=true}.
      */
     @Test
+    @EnabledIfSystemProperty(named = "mremora.slowSims", matches = "true")
     void simCoarseTimerThroughput() {
         long[] granularities = {15_600_000L, MS};
         long[] rtts = {MS, 50 * MS};
@@ -241,6 +236,50 @@ class SimulatedLinkTest {
         assertThat(rows).isEqualTo(16);
     }
 
+    private static void twoMbit(Config c) {
+        c.rttNanos = 50 * MS;
+        c.bandwidthBps = 2_000_000;
+        c.width = 1920;
+        c.height = 1080;
+        c.bytesPerTile = 1176; // 510 tiles: a 600 KB first frame
+        c.changesPerTick = 10; // ~2.8 Mbit/s of changes: more than the link
+        c.changesUntil = 10 * SECOND;
+    }
+
+    private static SimulatedLink coarseTimerRun(long granularity) {
+        return new SimulatedLink(coarseTimerConfig(granularity)).run();
+    }
+
+    private static Config coarseTimerConfig(long granularity) {
+        return new Config().with(c -> {
+            c.timerGranularityNanos = granularity;
+            c.roundEveryPump = true; // every send waits for the next tick, like a sender thread sleeping on the OS timer
+            c.rttNanos = 50 * MS;
+            c.bandwidthBps = 50_000_000L;
+            // a 20 ms slack burst at 50 Mbit/s is 125 kB: the router buffer must hold one (the default 64 KiB does not)
+            c.routerQueueBytes = 128 * 1024;
+            c.width = 1920;
+            c.height = 1080;
+            c.maxMergeTiles = 8;
+            c.bytesPerTile = 4000;
+            c.changesPerTick = 60; // ~55 Mbit/s of changes: well above a 16 KiB-per-tick cap, at the link
+            c.changesUntil = 8 * SECOND;
+            c.runFor = 8 * SECOND;
+        });
+    }
+
+    /** A 15.6 ms timer tick (Windows) must not cap the send rate at ~16 KiB per tick (about 8 Mbit/s). */
+    @Test
+    void simCoarseTimerKeepsThroughput() {
+        SimulatedLink coarse = coarseTimerRun(15_600_000L);
+        SimulatedLink fine = coarseTimerRun(MS);
+        double coarseBps = coarse.stats.sentBps(4 * SECOND, 8 * SECOND);
+        double fineBps = fine.stats.sentBps(4 * SECOND, 8 * SECOND);
+        assertThat(coarseBps).as("coarse " + coarseBps / 1e6 + " Mbit/s vs fine " + fineBps / 1e6 + " Mbit/s")
+                .isGreaterThanOrEqualTo(0.8 * fineBps);
+        assertThat(coarse.stats.maxQueueLatencyNanos).as(coarse.describe()).isLessThanOrEqualTo(500 * MS);
+    }
+
     private static double mean(double[] v) {
         double s = 0;
         for (double x : v) {
@@ -263,5 +302,110 @@ class SimulatedLinkTest {
             m = Math.max(m, x);
         }
         return m;
+    }
+
+    /** Worst case over 20 seeds: black-hole trips, longest done-rect gap with a loss pending, oldest unhealed age. */
+    private record Health(int trips, long maxDoneGapNanos, long maxUnhealedNanos) {
+        static Health of(List<SimulatedLink> runs) {
+            int trips = 0;
+            long gap = 0;
+            long age = 0;
+            for (SimulatedLink sim : runs) {
+                trips += sim.stats.blackholeTrips;
+                gap = Math.max(gap, sim.stats.maxDoneGapWithLossNanos);
+                age = Math.max(age, sim.stats.maxUnhealedAgeNanos);
+            }
+            return new Health(trips, gap, age);
+        }
+
+        String row(String label) {
+            return String.format(Locale.ROOT, "%n  %-28s trips %d, longest done gap with a loss pending %5d ms, "
+                    + "oldest unhealed (stat) %5d ms", label, trips, maxDoneGapNanos / MS, maxUnhealedNanos / MS);
+        }
+    }
+
+    private static Health health(double loss, int changesPerTick, Consumer<Config> more) {
+        Consumer<Config> base = c -> {
+            c.rttNanos = 50 * MS;
+            c.loss = loss;
+            c.bytesPerTile = 1700; // 8 tiles = 13.6 kB = 12 fragments of at most 1134 B
+            c.maxMergeTiles = 8;
+            c.changesPerTick = changesPerTick;
+            c.changesUntil = 10 * SECOND;
+            c.forcedSingle = true; // the agent's encoder since fix round 2
+        };
+        List<SimulatedLink> runs = runAll(base.andThen(more));
+        for (SimulatedLink sim : runs) {
+            assertThat(sim.stats.randomDrops).as(sim.describe()).isPositive();
+        }
+        return Health.of(runs);
+    }
+
+    /**
+     * The full-size black-hole rule ({@code UdpImageSender.fullSizeBlackhole}, stall 1.5 s) never trips on a path that
+     * merely loses packets: 1024x768, 12-fragment content, a large first frame and 0, 4 or 24 changed tiles per tick,
+     * 2%, 5% and 10% loss, 20 seeds each.
+     */
+    @Test
+    void simRandomLossNeverLooksLikeAFullSizeBlackhole() {
+        StringBuilder out = new StringBuilder();
+        List<String> tripped = new ArrayList<>();
+        for (double loss : new double[] {0.02, 0.05, 0.10}) {
+            for (int changes : new int[] {0, 4, 24}) {
+                Health h = health(loss, changes, c -> { });
+                String label = String.format(Locale.ROOT, "%.0f%% loss, %d tiles/tick", loss * 100, changes);
+                out.append(h.row(label));
+                if (h.trips() > 0) {
+                    tripped.add(label);
+                }
+            }
+        }
+        System.out.println("SimulatedLinkTest [1024x768, 12-fragment rects]:" + out);
+        assertThat(tripped).as("scenarios with a black-hole trip").isEmpty();
+    }
+
+    /**
+     * Before the final review: Mario's screen, 2560x1440 (920 tiles, a 1.56 MB first frame at 1700 B per tile), at 2%,
+     * 3%, 5% and 10% loss with a large first frame and 0, 4 or 24 changed tiles per tick; plus the coarse-timer run
+     * (50 Mbit/s, 128 KiB router queue, 20 ms bursts) and the 2 Mbit/s run of the other tests, on 20 seeds each. The
+     * full-size black-hole rule must not trip in any. Opt-in ({@code -Dmremora.slowSims=true}): about a minute.
+     */
+    @Test
+    @EnabledIfSystemProperty(named = "mremora.slowSims", matches = "true")
+    void simFullHdPlusAndLinkRunsNeverLookLikeAFullSizeBlackhole() {
+        StringBuilder out = new StringBuilder();
+        List<String> tripped = new ArrayList<>();
+        for (double loss : new double[] {0.02, 0.03, 0.05, 0.10}) {
+            for (int changes : new int[] {0, 4, 24}) {
+                Health h = health(loss, changes, c -> {
+                    c.width = 2560;
+                    c.height = 1440;
+                    c.runFor = 60 * SECOND;
+                });
+                String label = String.format(Locale.ROOT, "%.0f%% loss, %d tiles/tick", loss * 100, changes);
+                out.append(h.row(label));
+                if (h.trips() > 0) {
+                    tripped.add(label);
+                }
+            }
+        }
+        List<SimulatedLink> coarse = new ArrayList<>();
+        List<SimulatedLink> twoMbit = new ArrayList<>();
+        for (long seed = 1; seed <= SEEDS; seed++) {
+            long sd = seed;
+            coarse.add(new SimulatedLink(coarseTimerConfig(15_600_000L).with(c -> c.seed = sd)).run());
+            twoMbit.add(new SimulatedLink(new Config().with(SimulatedLinkTest::twoMbit).with(c -> c.seed = sd)).run());
+        }
+        Health hc = Health.of(coarse);
+        Health h2 = Health.of(twoMbit);
+        out.append(hc.row("coarse timer, 50 Mbit/s")).append(h2.row("2 Mbit/s"));
+        if (hc.trips() > 0) {
+            tripped.add("coarse timer");
+        }
+        if (h2.trips() > 0) {
+            tripped.add("2 Mbit/s");
+        }
+        System.out.println("SimulatedLinkTest [2560x1440 and link runs, 20 seeds]:" + out);
+        assertThat(tripped).as("scenarios with a black-hole trip").isEmpty();
     }
 }

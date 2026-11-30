@@ -3,6 +3,7 @@ package pl.mtech.mremora.viewer;
 import java.io.IOException;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
@@ -13,6 +14,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -32,9 +34,11 @@ import pl.mtech.mremora.protocol.udp.TileVersions;
  * upscales; otherwise the stream is corrupt, see below); the limits of {@link TileDecoder}
  * ({@link TileDecoder#MAX_RECT_PIXELS}, a JPEG checked by its header before decoding, rectangle inside the stream);
  * the epoch (a newer one starts new {@link TileVersions} for its stream size; an older one, or the current one with
- * another size, is dropped); decoding; then {@link TileVersions#claimNewer}: only the tiles not already painted by a
- * newer capture are kept, as sub-rectangles of the decoded pixels (one per run of tiles in a tile row). A rectangle
- * with nothing newer is reported {@link Outcomes#applied applied} at once, without the UI. A rectangle that fails
+ * another size, is dropped; so is one below the epoch {@link #raiseEpoch raised} by a {@code TransportState}, so late
+ * UDP rectangles from before a fall to TCP never paint over the TCP picture); decoding; then
+ * {@link TileVersions#claimNewer}: only the tiles not already painted by a newer capture are kept, as sub-rectangles
+ * of the decoded pixels (one per run of tiles in a tile row). A rectangle with nothing newer is reported
+ * {@link Outcomes#applied applied} at once, without the UI. A rectangle that fails
  * before or after the claim is {@link Outcomes#dropped dropped} with a {@code WARNING}; the stream goes on (the agent
  * resends its tiles).
  *
@@ -47,15 +51,21 @@ import pl.mtech.mremora.protocol.udp.TileVersions;
  *
  * <p>UI backlog: at most {@value #MAX_POSTED_BATCHES} batches are posted to the UI and not yet run. Beyond that the
  * decoder thread waits (interruptibly; {@link #close()} releases it), so a stalled UI thread keeps the backlog as the
- * still encoded rectangles in the decoder's queue, not as decoded pixels. The agent's capture gate (at most two
- * unresolved captures) bounds that queue in turn.
+ * still encoded rectangles in the decoder's queue, not as decoded pixels. That queue holds at most
+ * {@value #QUEUE_AREA_FACTOR} × stream area × 4 B of encoded bytes (of the newest rectangle's stream); beyond that the
+ * oldest waiting rectangles are dropped at {@link #offer} (the newest one is always kept) and reported
+ * {@link Outcomes#dropped dropped}, so the agent sends the current tiles again. A batch whose epoch has been
+ * {@link #raiseEpoch raised} past before the UI runs it is reported dropped instead of painted.
  *
  * <p>Corrupt stream (like {@link TileDecoder}): a stream larger than the agent's screen, or a sink that throws, calls
  * {@code onCorrupt("protocol error")} once on the UI executor; nothing is decoded or delivered afterwards.
  */
 final class UdpTileDecoder implements AutoCloseable {
 
-    /** How rectangles ended; called on the decoder thread (skipped, failed) or the UI thread (batch applied). */
+    /**
+     * How rectangles ended; called on the decoder thread (skipped, failed), the UI thread (batch applied, not taken
+     * or stale) or the thread of {@link #offer} (dropped from a full queue).
+     */
     interface Outcomes {
 
         /** The rectangle was painted, or skipped because all its tiles already carry a newer version. */
@@ -72,6 +82,8 @@ final class UdpTileDecoder implements AutoCloseable {
     /** Batches posted to the UI and not yet run, at most. */
     static final int MAX_POSTED_BATCHES = 2;
     static final String CORRUPT_REASON = TileDecoder.CORRUPT_REASON;
+    /** Encoded bytes waiting for the decoder, at most this many times the stream area × 4 B. */
+    static final int QUEUE_AREA_FACTOR = 2;
 
     private final Supplier<ScreenInfo> screen;
     private final Executor deliverOn;
@@ -79,8 +91,14 @@ final class UdpTileDecoder implements AutoCloseable {
     private final Outcomes outcomes;
     private final Consumer<String> onCorrupt;
     private final ExecutorService decoderThread;
-    /** Rectangles offered and not yet taken by the decoder thread. */
-    private final AtomicInteger queued = new AtomicInteger();
+    /** Guards {@link #waiting} and {@link #waitingBytes}: rectangles offered, not yet taken by the decoder thread. */
+    private final Object queueLock = new Object();
+    private final ArrayDeque<CompleteRect> waiting = new ArrayDeque<>();
+    private long waitingBytes;
+    /** The lowest epoch still accepted, raised by {@link #raiseEpoch} (any thread); -1 before. */
+    private final AtomicInteger raisedEpoch = new AtomicInteger(-1);
+    /** Rectangles dropped for an epoch below the current one (any of the three checks); any thread. */
+    private final AtomicLong staleEpochDrops = new AtomicLong();
 
     private volatile boolean closed;
     /** Set once by the first corruption (decoder or UI thread). */
@@ -121,18 +139,60 @@ final class UdpTileDecoder implements AutoCloseable {
         });
     }
 
-    /** Queues a rectangle for decoding. Never blocks; ignored after {@link #close()} or a corrupt stream. */
+    /**
+     * Queues a rectangle for decoding; when the waiting encoded bytes exceed the queue limit (see the class
+     * description) the oldest waiting rectangles are reported dropped on this thread. Never blocks; ignored after
+     * {@link #close()} or a corrupt stream.
+     */
     void offer(CompleteRect rect) {
         Objects.requireNonNull(rect, "rect");
         if (closed || failed.get()) {
             return;
         }
-        queued.incrementAndGet();
-        try {
-            decoderThread.execute(() -> process(rect));
-        } catch (RejectedExecutionException e) {
-            queued.decrementAndGet(); // closed concurrently
+        List<CompleteRect> evicted = List.of();
+        synchronized (queueLock) {
+            waiting.addLast(rect);
+            waitingBytes += rect.data().length;
+            long limit = (long) QUEUE_AREA_FACTOR * rect.streamWidth() * rect.streamHeight() * 4;
+            while (waitingBytes > limit && waiting.size() > 1) {
+                if (evicted.isEmpty()) {
+                    evicted = new ArrayList<>();
+                }
+                CompleteRect oldest = waiting.pollFirst();
+                waitingBytes -= oldest.data().length;
+                evicted.add(oldest);
+            }
         }
+        if (!evicted.isEmpty()) {
+            LOG.log(Level.DEBUG, "Decoder queue full, dropping {0} waiting UDP rectangles", evicted.size());
+            for (CompleteRect old : evicted) {
+                if (!closed) {
+                    outcomes.dropped(old.rectId());
+                }
+            }
+        }
+        try {
+            decoderThread.execute(this::processNext); // one task per offer; a task finding the queue empty is a no-op
+        } catch (RejectedExecutionException e) {
+            // closed concurrently
+        }
+    }
+
+    /**
+     * From now on rectangles of an epoch below {@code epoch} are dropped (reported {@link Outcomes#dropped}), also
+     * those already queued or in a batch the UI has not run yet. Never lowers it. Any thread.
+     */
+    void raiseEpoch(int epoch) {
+        raisedEpoch.accumulateAndGet(epoch, Math::max);
+    }
+
+    /**
+     * Rectangles dropped so far because their epoch was below the current one: on arrival at the decoder, or in a
+     * batch whose epoch was {@link #raiseEpoch raised} past before it was handed to or run by the UI. Testy. Any
+     * thread.
+     */
+    long staleEpochDrops() {
+        return staleEpochDrops.get();
     }
 
     /** Stops the decoder thread; nothing reaches the sink, {@link Outcomes} or the corrupt callback after this. */
@@ -143,6 +203,20 @@ final class UdpTileDecoder implements AutoCloseable {
             postedLock.notifyAll(); // a decoder thread waiting for the UI gives up
         }
         decoderThread.shutdownNow();
+    }
+
+    /** Tests: rectangles waiting for the decoder thread. */
+    int queuedRects() {
+        synchronized (queueLock) {
+            return waiting.size();
+        }
+    }
+
+    /** Tests: encoded bytes of the rectangles waiting for the decoder thread. */
+    long queuedBytes() {
+        synchronized (queueLock) {
+            return waitingBytes;
+        }
     }
 
     /** Tests: batches posted to the UI and not yet run. */
@@ -164,8 +238,19 @@ final class UdpTileDecoder implements AutoCloseable {
         return decoderThread.isTerminated();
     }
 
+    private void processNext() {
+        CompleteRect rect;
+        synchronized (queueLock) {
+            rect = waiting.pollFirst();
+            if (rect == null) {
+                return; // dropped from the full queue
+            }
+            waitingBytes -= rect.data().length;
+        }
+        process(rect);
+    }
+
     private void process(CompleteRect rect) {
-        queued.decrementAndGet();
         if (closed || failed.get()) {
             return;
         }
@@ -192,7 +277,7 @@ final class UdpTileDecoder implements AutoCloseable {
         if (closed) {
             return;
         }
-        if (!batchRects.isEmpty() && (queued.get() == 0 || batchRects.size() >= MAX_BATCH_RECTS)) {
+        if (!batchRects.isEmpty() && (queuedRects() == 0 || batchRects.size() >= MAX_BATCH_RECTS)) {
             flush();
         }
     }
@@ -218,8 +303,16 @@ final class UdpTileDecoder implements AutoCloseable {
             case TileFragment.JPEG -> TileUpdate.Encoding.JPEG;
             default -> throw new IllegalArgumentException("Unsupported encoding " + rect.encoding());
         };
-        if (rect.epoch() < epoch) {
-            throw new IllegalArgumentException("Rectangle of the old epoch " + rect.epoch() + " in " + epoch);
+        int lowest = Math.max(epoch, raisedEpoch.get());
+        if (rect.epoch() < lowest) {
+            // Late, e.g. from before a fall to TCP: a newer picture owns the image. Expected, not a failure.
+            LOG.log(Level.DEBUG, "Dropping UDP rectangle {0} of the old epoch {1} (now {2})", rect.rectId(),
+                    rect.epoch(), lowest);
+            staleEpochDrops.incrementAndGet();
+            if (!closed) {
+                outcomes.dropped(rect.rectId());
+            }
+            return;
         }
         if (rect.epoch() == epoch && (sw != streamWidth || sh != streamHeight)) {
             throw new IllegalArgumentException("Stream %dx%d inside the %dx%d epoch %d".formatted(
@@ -308,15 +401,23 @@ final class UdpTileDecoder implements AutoCloseable {
         DecodedTiles batch = new DecodedTiles(batchSequence, streamWidth, streamHeight, List.copyOf(batchPatches),
                 batchBytes);
         List<Long> rects = List.copyOf(batchRects);
+        int batchEpoch = epoch;
         batchPatches.clear();
         batchRects.clear();
         batchBytes = 0;
         batchPixels = 0;
+        if (batchEpoch < raisedEpoch.get()) {
+            staleEpochDrops.addAndGet(rects.size());
+            if (!closed) {
+                rects.forEach(outcomes::dropped); // stale: a newer picture owns the image now
+            }
+            return;
+        }
         if (!awaitPostSlot()) {
             return; // closed: nothing is reported any more
         }
         try {
-            deliverOn.execute(() -> deliver(batch, rects));
+            deliverOn.execute(() -> deliver(batch, rects, batchEpoch));
         } catch (RuntimeException e) {
             releasePostSlot();
             LOG.log(Level.WARNING, "Cannot hand a UDP batch over to the UI", e);
@@ -360,16 +461,21 @@ final class UdpTileDecoder implements AutoCloseable {
     }
 
     /** UI thread: a posted batch runs; its slot is released whatever happens. */
-    private void deliver(DecodedTiles batch, List<Long> rects) {
+    private void deliver(DecodedTiles batch, List<Long> rects, int batchEpoch) {
         try {
-            apply(batch, rects);
+            apply(batch, rects, batchEpoch);
         } finally {
             releasePostSlot();
         }
     }
 
-    private void apply(DecodedTiles batch, List<Long> rects) {
+    private void apply(DecodedTiles batch, List<Long> rects, int batchEpoch) {
         if (closed || failed.get()) {
+            return;
+        }
+        if (batchEpoch < raisedEpoch.get()) {
+            staleEpochDrops.addAndGet(rects.size());
+            rects.forEach(outcomes::dropped); // raised while the batch waited for the UI: never painted
             return;
         }
         boolean taken;

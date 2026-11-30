@@ -5,6 +5,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.ByteBuffer;
 import org.junit.jupiter.api.Test;
+import pl.mtech.mremora.protocol.input.InputEvent;
+import pl.mtech.mremora.protocol.input.NumberedInput;
 
 class MessageCodecTest {
 
@@ -27,9 +29,40 @@ class MessageCodecTest {
         byte[] key = new byte[32];
         java.util.Arrays.fill(key, (byte) 0xA5);
         for (Message message : new Message[] {
-                new UdpSetup(65_535, -1, key), new TransportState(TransportState.Mode.UDP, 65_535)}) {
+                new UdpSetup(65_535, -1, key), new TransportState(TransportState.Mode.UDP, 65_535),
+                new TransportState(TransportState.Mode.TCP, 9, true, true),
+                new TransportState(TransportState.Mode.TCP, 9, true, false)}) {
             assertThat(codec.decode(codec.encode(message))).contains(message);
         }
+    }
+
+    @Test
+    void inputMessagesSurviveARoundTrip() {
+        for (Message message : new Message[] {
+                new InputEvents(java.util.List.of(
+                        new NumberedInput(1, new InputEvent.Move(0, 65_535)),
+                        new NumberedInput(5, new InputEvent.Button(MouseButton.Button.RIGHT, true, 3, 4)),
+                        new NumberedInput(6, new InputEvent.Wheel(-12, 7, 8)))),
+                new InputEvents(4, java.util.List.of(new NumberedInput(5, new InputEvent.Move(1, 1)))),
+                new InputAck(Long.MAX_VALUE)}) {
+            assertThat(codec.decode(codec.encode(message))).contains(message);
+        }
+    }
+
+    @Test
+    void malformedInputEventsBecomeProtocolErrors() {
+        // count = 0
+        var in = buffer(0x00, 0x00, 0x00, 0x03, 0x24, 0x00, 0x00);
+
+        assertThatThrownBy(() -> codec.decode(in)).isInstanceOf(ProtocolException.class);
+    }
+
+    @Test
+    void inputAckWithMissingBytesIsAProtocolError() {
+        var in = buffer(0x00, 0x00, 0x00, 0x05, 0x25, 0x00, 0x00, 0x00, 0x07);
+
+        assertThatThrownBy(() -> codec.decode(in)).isInstanceOf(ProtocolException.class)
+                .hasMessageContaining("too short");
     }
 
     @Test

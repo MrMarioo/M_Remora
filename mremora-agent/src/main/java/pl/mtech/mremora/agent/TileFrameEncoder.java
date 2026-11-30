@@ -19,11 +19,18 @@ import pl.mtech.mremora.protocol.udp.UdpImageSender;
  * {@link #nextForUdp} (v3 over UDP) returns them as one {@link UdpFrame} of smaller rectangles, together with the
  * tiles the UDP sender forced. Both share one reference image and one sequence.
  *
- * <p>Epoch: starts at 0 and grows by one exactly where an existing reference is dropped because the stream size
- * changed; the first frame and a {@code StreamConfig} that yields the same size keep it.
+ * <p>Epoch: starts at 0 and grows by one where an existing reference is dropped because the stream size changed, and
+ * at every {@link #startNewEpoch()} (a transport switch), which drops the reference itself; the size change that a
+ * new {@link #capStream cap} causes at the next capture is then part of that one bump. The first frame and a
+ * {@code StreamConfig} that yields the same size keep it. Exhausting the u16 epoch is not wrapped: the sender and
+ * {@code TransportState} reject the value, which ends the session.
  *
- * <p>{@link #next()} and {@link #nextForUdp} must be called from one thread; {@link #configure} and {@link #epoch()}
- * may be called from any.
+ * <p>The stream size is the screen fitted into the viewer's {@link #configure StreamConfig} merged with the agent's
+ * {@link #capStream cap}: the smaller limit on each axis, 0 meaning no limit on that side.
+ *
+ * <p>{@link #next()} and {@link #nextForUdp} must be called from one thread; {@link #configure}, {@link #capStream},
+ * {@link #epoch()} and {@link #startNewEpoch()} may be called from any (encoding and {@code startNewEpoch} hold the
+ * encoder's lock, so a new epoch never splits a capture).
  */
 final class TileFrameEncoder {
 
@@ -34,7 +41,7 @@ final class TileFrameEncoder {
     /**
      * One capture for the UDP sender.
      *
-     * @param epoch      the encoder's epoch of this capture's stream size
+     * @param epoch      the encoder's epoch of this capture (see the class description)
      * @param captureSeq the frame sequence, growing with every non-empty frame
      * @param rects      tile-aligned rectangles; empty when nothing changed and nothing was forced
      */
@@ -52,10 +59,13 @@ final class TileFrameEncoder {
     private final FrameScaler scaler = new FrameScaler();
     private final JpegFrameEncoder jpeg = new JpegFrameEncoder(JpegFrameEncoder.DEFAULT_QUALITY);
     private volatile StreamConfig config = StreamConfig.FULL_RESOLUTION;
+    private volatile StreamConfig cap = StreamConfig.FULL_RESOLUTION;
     private int[] reference;
     private StreamSize referenceSize;
     private long sequence;
     private volatile int epoch;
+    /** The size of the latest capture, {@code null} before the first ({@link #capReduces}). */
+    private volatile StreamSize captureSize;
 
     TileFrameEncoder(ScreenCapturer capturer) {
         this.capturer = capturer;
@@ -66,13 +76,62 @@ final class TileFrameEncoder {
         this.config = Objects.requireNonNull(config, "config");
     }
 
+    /**
+     * The agent's own limit on the stream size (e.g. 1280x720 on the TCP fallback), merged with the viewer's
+     * {@link #configure StreamConfig} by taking the smaller limit on each axis. Takes effect at the next capture; any
+     * thread.
+     */
+    void capStream(StreamConfig cap) {
+        this.cap = Objects.requireNonNull(cap, "cap");
+    }
+
+    /**
+     * Starts a new epoch at once (a transport switch; the capture loop is stopped): epoch + 1 and the reference is
+     * dropped, so the next capture is a full frame. A size change at that capture (a new {@link #capStream cap})
+     * does not bump the epoch again. Any thread.
+     *
+     * @return the new epoch, greater than every epoch of a frame produced so far
+     */
+    synchronized int startNewEpoch() {
+        epoch++;
+        reference = null;
+        return epoch;
+    }
+
+    /**
+     * Whether {@code cap} actually makes the stream smaller than the viewer's {@link #configure StreamConfig} alone,
+     * for the size of the latest capture (before the first: the screen's {@link ScreenCapturer#info()}). Any thread.
+     */
+    boolean capReduces(StreamConfig cap) {
+        Objects.requireNonNull(cap, "cap");
+        StreamSize screen = captureSize;
+        if (screen == null) {
+            screen = new StreamSize(capturer.info().width(), capturer.info().height());
+        }
+        StreamConfig viewer = config;
+        return !StreamSize.fit(screen.width(), screen.height(), viewer)
+                .equals(StreamSize.fit(screen.width(), screen.height(), merge(viewer, cap)));
+    }
+
+    /** The smaller limit of {@code a} and {@code b} on each axis; 0 means no limit on that side. */
+    static StreamConfig merge(StreamConfig a, StreamConfig b) {
+        return new StreamConfig(smallerLimit(a.maxWidth(), b.maxWidth()), smallerLimit(a.maxHeight(), b.maxHeight()));
+    }
+
+    private static int smallerLimit(int a, int b) {
+        if (a == 0) {
+            return b;
+        }
+        return b == 0 ? a : Math.min(a, b);
+    }
+
     /** The current epoch (see the class description); any thread. */
     int epoch() {
         return epoch;
     }
 
     /** @return the parts of one frame, or an empty list when nothing changed */
-    List<TileUpdate> next() {
+    synchronized List<TileUpdate> next() {
         Encoded e = encodeNext(null, RectPlanner.MAX_MERGE_TILES);
         if (e == null) {
             return List.of();
@@ -102,16 +161,17 @@ final class TileFrameEncoder {
     }
 
     /**
-     * Like {@link #next()}, but for the UDP sender: the changed tiles plus {@code forced} (tiles whose last sent
-     * version was lost; ignored when they belong to another epoch than this capture's), in rectangles of at most
-     * {@link RectPlanner#UDP_MAX_MERGE_TILES} tiles.
+     * Like {@link #next()}, but for the UDP sender: the changed tiles in rectangles of at most
+     * {@link RectPlanner#UDP_MAX_MERGE_TILES} tiles, plus {@code forced} (tiles whose last sent version was lost;
+     * ignored when they belong to another epoch than this capture's) each in a rectangle of its own - also when it
+     * changed as well.
      */
     UdpFrame nextForUdp(TileDelivery.Forced forced) {
         return nextForUdp(forced, RectPlanner.UDP_MAX_MERGE_TILES);
     }
 
     /** {@link #nextForUdp(TileDelivery.Forced)} with another merge width; for the benchmark that chose it. */
-    UdpFrame nextForUdp(TileDelivery.Forced forced, int maxMergeTiles) {
+    synchronized UdpFrame nextForUdp(TileDelivery.Forced forced, int maxMergeTiles) {
         Objects.requireNonNull(forced, "forced");
         Encoded e = encodeNext(forced, maxMergeTiles);
         if (e == null) {
@@ -129,12 +189,16 @@ final class TileFrameEncoder {
 
     /** Captures and encodes the dirty (and forced) tiles; {@code null} when there is nothing to send. */
     private Encoded encodeNext(TileDelivery.Forced forced, int maxMergeTiles) {
-        StreamConfig cfg = config;
+        StreamConfig cfg = merge(config, cap);
         var capture = capturer.capture();
+        if (captureSize == null || captureSize.width() != capture.getWidth()
+                || captureSize.height() != capture.getHeight()) {
+            captureSize = new StreamSize(capture.getWidth(), capture.getHeight());
+        }
         StreamSize size = StreamSize.fit(capture.getWidth(), capture.getHeight(), cfg);
         if (!size.equals(referenceSize)) {
             if (reference != null) {
-                epoch++; // the viewer's image of the old size is gone: a new epoch
+                epoch++; // the viewer's image of the old size is gone: a new epoch (startNewEpoch already bumped)
             }
             reference = null;
             referenceSize = size;
@@ -143,13 +207,20 @@ final class TileFrameEncoder {
         int h = size.height();
         int[] pixels = scaler.toStreamPixels(capture, size);
         BitSet dirty = DirtyTiles.find(pixels, reference, w, h);
+        BitSet resent = new BitSet();
         if (forced != null && forced.epoch() == epoch) {
-            dirty.or(forced.tiles().get(0, DirtyTiles.cols(w) * DirtyTiles.rows(h)));
+            resent = forced.tiles().get(0, DirtyTiles.cols(w) * DirtyTiles.rows(h));
+            dirty.andNot(resent); // changed and forced: re-sent alone like the other forced tiles
         }
-        if (dirty.isEmpty()) {
+        if (dirty.isEmpty() && resent.isEmpty()) {
             return null;
         }
-        List<RectPlanner.PlannedRect> planned = RectPlanner.plan(pixels, w, h, dirty, maxMergeTiles);
+        // UDP: a forced tile goes out as a rect of its own, so a lost fragment costs a one-tile re-send next time,
+        // not a re-send of up to maxMergeTiles that would itself rarely get through under loss.
+        List<RectPlanner.PlannedRect> planned = new ArrayList<>(RectPlanner.plan(pixels, w, h, dirty, maxMergeTiles));
+        if (!resent.isEmpty()) {
+            planned.addAll(RectPlanner.plan(pixels, w, h, resent, 1));
+        }
         var data = new ArrayList<byte[]>(planned.size());
         for (var p : planned) {
             data.add(encode(p, pixels, w));

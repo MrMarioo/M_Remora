@@ -168,4 +168,29 @@ class UdpPeerTest {
 
         assertThat(agent.rttOf(probe, 1_500)).isEmpty();
     }
+
+    @Test
+    void fullSizeProbeFillsTheDatagramAndIsAnsweredSmall() {
+        UdpPeer agent = new UdpPeer(Direction.AGENT, SESSION_FOR_FULL_PROBE, fullProbeKey());
+        UdpPeer viewer = new UdpPeer(Direction.VIEWER, SESSION_FOR_FULL_PROBE, fullProbeKey());
+
+        byte[] wire = agent.probe(42, UdpPeer.FULL_PROBE_LENGTH);
+
+        assertThat(wire).hasSize(1200);
+        UdpPacket probe = viewer.open(ByteBuffer.wrap(wire)).orElseThrow();
+        assertThat(probe.payload()).hasSize(UdpPacketCodec.MAX_PAYLOAD);
+        byte[] reply = viewer.answer(probe).orElseThrow();
+        UdpPacket opened = agent.open(ByteBuffer.wrap(reply)).orElseThrow();
+        assertThat(opened.payload()).hasSize(UdpPeer.REPLY_LENGTH);
+        assertThat(agent.rttOf(opened, 50)).hasValue(8);
+        assertThat(agent.probe(60)).hasSize(UdpPacketCodec.HEADER + UdpPeer.PROBE_LENGTH + UdpPacketCodec.MAC_LENGTH);
+    }
+
+    private static final int SESSION_FOR_FULL_PROBE = 0x0F11_0001;
+
+    private static byte[] fullProbeKey() {
+        byte[] k = new byte[32];
+        java.util.Arrays.fill(k, (byte) 9);
+        return k;
+    }
 }

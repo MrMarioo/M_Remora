@@ -145,7 +145,7 @@ class UdpPacketCodecTest {
     @Test
     void unknownType() throws Exception {
         byte[] p = validViewerPacket();
-        p[1] = 5; // 3 = TILE and 4 = ACK are known since plan 2
+        p[1] = 7; // 3 = TILE, 4 = ACK known since plan 2; 5 = INPUT, 6 = INPUT_ACK since plan 3
         assertThat(decode(resign(p), SESSION, Direction.VIEWER)).isEmpty();
     }
 

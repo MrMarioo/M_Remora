@@ -394,4 +394,98 @@ class ImpairedDatagramHandlerTest {
 
         assertThat(queued).allSatisfy(p -> assertThat(p.refCnt()).isZero());
     }
+
+    // --- runtime switch ---
+
+    private static DatagramPacket sized(int size) {
+        return new DatagramPacket(Unpooled.buffer(size).writeZero(size), SELF, PEER);
+    }
+
+    private int outboundCount() {
+        int n = 0;
+        Object o;
+        while ((o = channel.readOutbound()) != null) {
+            n++;
+            ((DatagramPacket) o).release();
+        }
+        return n;
+    }
+
+    @Test
+    void switchBlocksAndUnblocksAtRuntime() {
+        ImpairmentSwitch sw = new ImpairmentSwitch();
+        ImpairedDatagramHandler handler = new ImpairedDatagramHandler(LinkImpairment.NONE, sw);
+        channel = new EmbeddedChannel(handler);
+
+        sw.blockInbound(true);
+        assertThat(sw.inboundBlocked()).isTrue();
+        channel.writeInbound(packet(1));
+        assertThat(drainInboundIds()).isEmpty();
+        channel.writeAndFlush(packet(2));
+        assertThat(outboundCount()).isEqualTo(1); // outbound still open
+        assertThat(handler.droppedInbound()).isEqualTo(1);
+
+        sw.blockInbound(false);
+        channel.writeInbound(packet(3));
+        assertThat(drainInboundIds()).containsExactly(3);
+
+        sw.blockOutbound(true);
+        assertThat(sw.outboundBlocked()).isTrue();
+        channel.writeAndFlush(packet(4));
+        assertThat(outboundCount()).isZero();
+        channel.writeInbound(packet(5));
+        assertThat(drainInboundIds()).containsExactly(5); // inbound still open
+        assertThat(handler.droppedOutbound()).isEqualTo(1);
+
+        sw.blockOutbound(false);
+        channel.writeAndFlush(packet(6));
+        assertThat(outboundCount()).isEqualTo(1);
+    }
+
+    @Test
+    void staticBlockStillWins() {
+        ImpairmentSwitch sw = new ImpairmentSwitch();
+        channel = new EmbeddedChannel(new ImpairedDatagramHandler(LinkImpairment.blocked(), sw));
+        sw.blockInbound(false);
+        sw.blockOutbound(false);
+        channel.writeInbound(packet(1));
+        channel.writeAndFlush(packet(2));
+        assertThat(drainInboundIds()).isEmpty();
+        assertThat(outboundCount()).isZero();
+    }
+
+    @Test
+    void largeDatagramsDroppedSmallPass() {
+        ImpairmentSwitch sw = new ImpairmentSwitch();
+        ImpairedDatagramHandler handler = new ImpairedDatagramHandler(LinkImpairment.NONE, sw);
+        channel = new EmbeddedChannel(handler);
+        sw.dropInboundAbove(100);
+        sw.dropOutboundAbove(100);
+        assertThat(sw.inboundDropAbove()).isEqualTo(100);
+        assertThat(sw.outboundDropAbove()).isEqualTo(100);
+
+        channel.writeInbound(sized(100)); // not above: passes
+        channel.writeInbound(sized(101)); // dropped
+        channel.writeAndFlush(sized(100));
+        channel.writeAndFlush(sized(1200));
+        int in = 0;
+        DatagramPacket p;
+        while ((p = channel.readInbound()) != null) {
+            in++;
+            p.release();
+        }
+        assertThat(in).isEqualTo(1);
+        assertThat(outboundCount()).isEqualTo(1);
+        assertThat(handler.droppedInbound()).isEqualTo(1);
+        assertThat(handler.droppedOutbound()).isEqualTo(1);
+
+        sw.dropInboundAbove(0);
+        sw.dropOutboundAbove(0);
+        channel.writeInbound(sized(1200));
+        channel.writeAndFlush(sized(1200));
+        p = channel.readInbound();
+        assertThat(p).isNotNull();
+        p.release();
+        assertThat(outboundCount()).isEqualTo(1);
+    }
 }

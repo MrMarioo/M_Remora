@@ -17,8 +17,8 @@ import pl.mtech.mremora.protocol.udp.TileDelivery;
  * non-empty capture. Captures never start more often than {@code minInterval}.
  *
  * <p>Interrupting the thread (the session's end, which interrupts before it closes the channel) ends the loop
- * silently. A channel closed without an interrupt (the UDP picture died mid-session, e.g. its sender failed) ends it
- * with one {@code WARNING}. A {@link RuntimeException} from the encoder or the gate is reported once to
+ * silently. A channel closed without an interrupt ends it with one {@code WARNING}, or at {@code DEBUG} when the
+ * channel gave up on failing I/O (a fall back to TCP follows). A {@link RuntimeException} from the encoder or the gate is reported once to
  * {@code onFailure} and ends the loop (forced tiles taken for that capture are lost with the session, which ends).
  */
 final class UdpCaptureLoop implements Runnable {
@@ -79,10 +79,18 @@ final class UdpCaptureLoop implements Runnable {
         }
     }
 
-    /** The channel is closed: silent when the session is ending (interrupted), otherwise one warning. */
+    /**
+     * The channel is closed: silent when the session is ending or switching (interrupted) and at DEBUG when it gave up
+     * on failing I/O (the session falls back to TCP); otherwise one warning.
+     */
     private void closedUnderneath() {
-        if (!Thread.currentThread().isInterrupted()) {
-            LOG.log(Level.WARNING, "The UDP picture closed while the session runs; capturing stopped");
+        if (Thread.currentThread().isInterrupted()) {
+            return;
         }
+        if (channel.failedOnIo()) {
+            LOG.log(Level.DEBUG, "The UDP picture failed on I/O; capturing stopped until the switch to TCP");
+            return;
+        }
+        LOG.log(Level.WARNING, "The UDP picture closed while the session runs; capturing stopped");
     }
 }

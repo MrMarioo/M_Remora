@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import pl.mtech.mremora.protocol.netty.ImpairedDatagramHandler;
+import pl.mtech.mremora.protocol.netty.ImpairmentSwitch;
 import pl.mtech.mremora.protocol.netty.LinkImpairment;
 import pl.mtech.mremora.protocol.udp.UdpPacket;
 
@@ -58,11 +59,21 @@ final class UdpEndpoint implements AutoCloseable {
      * @return empty (and a {@code WARNING} logged) when the bind fails
      */
     static Optional<UdpEndpoint> bind(EventLoopGroup group, int port, LinkImpairment impairment) {
+        return bind(group, port, impairment, null);
+    }
+
+    /**
+     * Like {@link #bind(EventLoopGroup, int, LinkImpairment)}; a non-null {@code switches} installs the impairment
+     * handler even for {@link LinkImpairment#NONE}, so the test can block and restore the socket at runtime.
+     */
+    static Optional<UdpEndpoint> bind(EventLoopGroup group, int port, LinkImpairment impairment,
+                                      ImpairmentSwitch switches) {
         Objects.requireNonNull(group, "group");
         Objects.requireNonNull(impairment, "impairment");
         Receiver receiver = new Receiver();
-        ImpairedDatagramHandler impairer =
-                impairment.equals(LinkImpairment.NONE) ? null : new ImpairedDatagramHandler(impairment);
+        ImpairedDatagramHandler impairer = impairment.equals(LinkImpairment.NONE) && switches == null
+                ? null
+                : new ImpairedDatagramHandler(impairment, switches == null ? new ImpairmentSwitch() : switches);
         try {
             Channel ch = new Bootstrap()
                     .group(group)

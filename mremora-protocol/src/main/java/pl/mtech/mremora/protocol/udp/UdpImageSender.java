@@ -46,6 +46,18 @@ public final class UdpImageSender {
     public static final long MIN_BUDGET_BYTES = 64 * 1024;
     /** Viewer side of the capture gate: at most this many captures with unresolved rectangles. */
     public static final int MAX_UNRESOLVED_CAPTURES = 2;
+    /**
+     * On-wire size from which a {@code TILE} datagram counts as full size for {@link #fullSizeBlackhole}: a full
+     * fragment is 1200 B; tails and small rects are below.
+     */
+    public static final int FULL_SIZE_BYTES = 1100;
+    /**
+     * Full-size {@code TILE}s declared lost since the last acknowledged one before {@link #fullSizeBlackhole} can say
+     * yes. Together with the time condition: a burst drop at a shallow buffer (a 20 ms pacer burst) can exceed it, but
+     * the next full-size ack comes within an RTT, long before a stall.
+     */
+    public static final int BLACKHOLE_LOSSES = 16;
+
     /** Shortest interval of resolve probes (see the class description). */
     static final long RESOLVE_PROBE_MIN_NANOS = 200_000_000L;
 
@@ -69,9 +81,44 @@ public final class UdpImageSender {
         }
     }
 
+    /**
+     * Gets the outcome of each viewer {@code ACK} and every {@code TILE} loss, for the transport supervisor. All events
+     * of one {@link #onPacket} or {@link #poll} carry that call's {@code nowNanos}; within one ACK: packet progress,
+     * then newly done rectangles, then losses. Called on the sender's thread.
+     */
+    public interface ProgressListener {
+        ProgressListener NONE = new ProgressListener() {
+            @Override
+            public void ackProgress(long nowNanos, boolean tileAcked) { }
+
+            @Override
+            public void tileLost(long nowNanos) { }
+
+            @Override
+            public void rectDone(long nowNanos) { }
+        };
+
+        /**
+         * An ACK newly acknowledged at least one packet.
+         *
+         * @param tileAcked at least one of them is a {@code TILE}; {@code false}: probes only
+         */
+        void ackProgress(long nowNanos, boolean tileAcked);
+
+        /** A {@code TILE} packet was declared lost (a lost probe is not reported). */
+        void tileLost(long nowNanos);
+
+        /**
+         * An ACK reported at least one rectangle newly done (the viewer applied it; a dropped rectangle is not done).
+         * Comes after that ACK's {@link #ackProgress} and before its losses.
+         */
+        void rectDone(long nowNanos);
+    }
+
     private record Queued(long rectId, byte[] payload) {}
 
-    private record InFlight(long rectId, long sentNanos) {}
+    /** @param full a {@code TILE} datagram of at least {@link #FULL_SIZE_BYTES} on the wire */
+    private record InFlight(long rectId, long sentNanos, boolean full) {}
 
     private static final long NO_RECT = 0;
     private static final Logger LOG = System.getLogger(UdpImageSender.class.getName());
@@ -80,7 +127,7 @@ public final class UdpImageSender {
     private final RttEstimator rtt = new RttEstimator();
     private final LossDetector loss = new LossDetector(rtt);
     private final SendPacer pacer;
-    private final TileDelivery delivery = new TileDelivery();
+    private final TileDelivery delivery;
     private final ArrayDeque<Queued> queue = new ArrayDeque<>();
     /** Packets in flight (acked or lost ones are removed), with their rectangle ({@link #NO_RECT} for a probe). */
     private final Map<Long, InFlight> inFlight = new HashMap<>();
@@ -104,9 +151,46 @@ public final class UdpImageSender {
     private long fragmentsQueued;
     private int maxFragmentsPerRect;
     private long tilesForced;
+    /** Entries of {@link #inFlight} that are {@code TILE} packets. */
+    private int tilesInFlight;
+    private ProgressListener progress = ProgressListener.NONE;
+    // Full-size TILEs, for fullSizeBlackhole().
+    private boolean anyFullSent;
+    private long lastFullSentNanos;
+    private int fullLostSinceAck;
+    /** When the first full-size loss since the last full-size ack was declared (valid while the count is positive). */
+    private long firstFullLossNanos;
+    /** No full-size send for this long forgets the full-size losses (see the 4-argument constructor). */
+    private final long blackholeWindowNanos;
 
+    /** A sender whose rectangles are numbered from 1 (the first UDP period of a session). */
     public UdpImageSender(UdpPeer peer, long nowNanos) {
+        this(peer, 1, nowNanos);
+    }
+
+    /**
+     * @param firstRectId the first {@code rectId}: {@link #nextRectId()} of the previous sender of the session, since
+     *                    the viewer remembers finished rectIds across UDP periods
+     * @throws IllegalArgumentException if {@code firstRectId < 1}
+     */
+    public UdpImageSender(UdpPeer peer, long firstRectId, long nowNanos) {
+        this(peer, firstRectId, nowNanos, Long.MAX_VALUE);
+    }
+
+    /**
+     * @param firstRectId  see {@link #UdpImageSender(UdpPeer, long, long)}
+     * @param stallNanos   the stall window of {@link #fullSizeBlackhole} (pass the same value there): when no
+     *                     full-size {@code TILE} has left the pacer for at least this long, the full-size losses
+     *                     counted so far are forgotten; {@link Long#MAX_VALUE} never forgets them
+     * @throws IllegalArgumentException if {@code firstRectId < 1} or {@code stallNanos < 1}
+     */
+    public UdpImageSender(UdpPeer peer, long firstRectId, long nowNanos, long stallNanos) {
+        if (stallNanos < 1) {
+            throw new IllegalArgumentException("stall must be positive: " + stallNanos);
+        }
+        this.blackholeWindowNanos = stallNanos;
         this.peer = Objects.requireNonNull(peer, "peer");
+        this.delivery = new TileDelivery(firstRectId);
         this.pacer = new SendPacer(nowNanos);
         this.lastElicitingSentNanos = nowNanos;
     }
@@ -227,7 +311,7 @@ public final class UdpImageSender {
             queuedBytes -= wireSize(head);
             byte[] datagram = peer.seal(Type.TILE, head.payload());
             long number = register(datagram, head.rectId(), backlogged, nowNanos);
-            delivery.packetSent(head.rectId(), number);
+            delivery.packetSent(head.rectId(), number, nowNanos);
             tilePacketsSent++;
             out.add(datagram);
         }
@@ -388,6 +472,47 @@ public final class UdpImageSender {
         return maxFragmentsPerRect;
     }
 
+    /**
+     * Statistics only (simulations): when the oldest unhealed loss started to age - the first send of the first
+     * replacement of a {@code TILE} lost on the network that no done rectangle has carried since
+     * ({@link TileDelivery#oldestUnhealedLossNanos}); empty when none. Not a fall signal: it measures backlog and churn
+     * as much as the path (see {@link #fullSizeBlackhole}).
+     */
+    public OptionalLong oldestUnhealedLossNanos() {
+        return delivery.oldestUnhealedLossNanos();
+    }
+
+    /**
+     * Whether the path looks like a black hole for full-size datagrams at {@code nowNanos}: full-size {@code TILE}s
+     * are leaving the pacer (one within the last {@code stallNanos}), at least {@value #BLACKHOLE_LOSSES} of them were
+     * declared lost since the last acknowledged one, and the first of those losses is at least {@code stallNanos}
+     * old. Count and time both: a burst drop does not trip it, a lost tail on a still screen (small datagrams, nothing
+     * leaving) cannot, and small rects completing meanwhile do not hide it. The time counts from the first loss, not
+     * from the last ack, so a short dropout after a still spell (an old ack) is no black hole (final review I-1).
+     * When no full-size {@code TILE} left the pacer for the constructor's stall window, the count (and so its
+     * first-loss time) starts again at the next full-size send: losses left over from before a still spell do not age
+     * through it. A quiet spell shorter than that window (a real black hole re-sends within it) keeps counting.
+     */
+    public boolean fullSizeBlackhole(long nowNanos, long stallNanos) {
+        return anyFullSent && nowNanos - lastFullSentNanos < stallNanos && fullLostSinceAck >= BLACKHOLE_LOSSES
+                && nowNanos - firstFullLossNanos >= stallNanos;
+    }
+
+    /** The {@code rectId} the next submitted rectangle gets; a later sender of the session starts there. */
+    public long nextRectId() {
+        return delivery.nextRectId();
+    }
+
+    /** {@code TILE} packets sent and neither acknowledged nor declared lost; probes never count. */
+    public int tilesInFlight() {
+        return tilesInFlight;
+    }
+
+    /** Replaces the receiver of ACK outcomes and {@code TILE} losses ({@link ProgressListener#NONE} by default). */
+    public void progressListener(ProgressListener listener) {
+        this.progress = Objects.requireNonNull(listener, "listener");
+    }
+
     /** Forced tiles handed out by {@link #takeForced} so far. */
     public long tilesForced() {
         return tilesForced;
@@ -416,33 +541,60 @@ public final class UdpImageSender {
         lastElicitingSentNanos = nowNanos;
         loss.sent(number, nowNanos, datagram.length, true, pacerLimited);
         pacer.consumed(datagram.length, nowNanos);
-        inFlight.put(number, new InFlight(rectId, nowNanos));
+        boolean full = rectId != NO_RECT && datagram.length >= FULL_SIZE_BYTES;
+        inFlight.put(number, new InFlight(rectId, nowNanos, full));
+        if (rectId != NO_RECT) {
+            tilesInFlight++;
+        }
+        if (full) {
+            if (anyFullSent && nowNanos - lastFullSentNanos >= blackholeWindowNanos) {
+                fullLostSinceAck = 0; // nothing full-size left for a stall: old losses start no black-hole clock
+            }
+            anyFullSent = true;
+            lastFullSentNanos = nowNanos;
+        }
         return number;
     }
 
     private void onAck(AckFrame f, long nowNanos) {
         LossDetector.AckOutcome outcome = loss.onAck(f.packets(), f.ackDelayMs() * NANOS_PER_MS, nowNanos);
+        boolean tileAcked = false;
         for (long n : outcome.acked()) {
-            inFlight.remove(n);
+            InFlight s = inFlight.remove(n);
+            if (s != null && s.rectId() != NO_RECT) {
+                tilesInFlight--;
+                tileAcked = true;
+                if (s.full()) {
+                    fullLostSinceAck = 0;
+                }
+            }
+        }
+        if (!outcome.acked().isEmpty()) {
+            progress.ackProgress(nowNanos, tileAcked);
         }
         delivery.packetsAcked(outcome.acked(), nowNanos);
-        boolean progress = false;
+        boolean ended = false;
+        boolean anyDone = false;
         for (Range r : f.doneRects()) {
             List<Long> ids = new ArrayList<>(live.subSet(r.from(), true, r.to(), true));
             for (long id : ids) {
-                progress |= delivery.done(id);
+                anyDone |= delivery.done(id);
                 live.remove(id);
             }
         }
+        ended |= anyDone;
         for (long id : f.droppedRects()) {
             if (delivery.dropped(id)) {
-                progress = true;
+                ended = true;
                 droppedReports++;
             }
             live.remove(id);
         }
-        if (progress) {
+        if (ended) {
             delivery.viewerProgress(nowNanos);
+        }
+        if (anyDone) {
+            progress.rectDone(nowNanos);
         }
         onLost(outcome.lost(), nowNanos);
         if (rtt.hasSample()) {
@@ -453,13 +605,18 @@ public final class UdpImageSender {
     private void onLost(List<Long> lost, long nowNanos) {
         for (long n : lost) {
             InFlight s = inFlight.remove(n);
-            delivery.packetLost(n);
+            delivery.packetLost(n, nowNanos);
             lostPackets++;
             if (s == null) {
                 continue;
             }
             if (s.rectId() != NO_RECT) {
                 live.remove(s.rectId());
+                tilesInFlight--;
+                progress.tileLost(nowNanos);
+                if (s.full() && fullLostSinceAck++ == 0) {
+                    firstFullLossNanos = nowNanos;
+                }
             }
             pacer.onLoss(s.sentNanos(), nowNanos);
         }

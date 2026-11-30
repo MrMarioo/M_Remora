@@ -5,5 +5,6 @@ package pl.mtech.mremora.protocol;
  */
 public sealed interface Message
         permits Hello, ScreenInfo, FrameUpdate, MouseMove, MouseButton, MouseWheel, Heartbeat, Bye,
-                TileUpdate, FrameAck, CursorPosition, StreamConfig, UdpSetup, TransportState {
+                TileUpdate, FrameAck, CursorPosition, StreamConfig, UdpSetup, TransportState,
+                InputEvents, InputAck {
 }

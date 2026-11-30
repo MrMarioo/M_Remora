@@ -149,4 +149,38 @@ class UdpImageReceiverTest {
         assertThat(out).hasSize(1);
         assertThat(ack(out.getFirst()).droppedRects()).containsExactly(5L);
     }
+
+    /** A sealed, opened agent packet of {@code type} with an 8-byte payload (INPUT_ACK, PROBE_REPLY). */
+    private UdpPacket eightBytes(Type type, long value) {
+        byte[] payload = ByteBuffer.allocate(8).putLong(value).array();
+        return viewerPeer.open(ByteBuffer.wrap(agentPeer.seal(type, payload))).orElseThrow();
+    }
+
+    @Test
+    void inputAcksAndProbeRepliesAreRangedWithoutTriggeringAnAck() {
+        UdpPacket inputAck1 = eightBytes(Type.INPUT_ACK, 1);
+        UdpPacket reply = eightBytes(Type.PROBE_REPLY, 42);
+        UdpPacket inputAck2 = eightBytes(Type.INPUT_ACK, 2);
+        receiver.onPacket(inputAck1, T0);
+        receiver.onPacket(reply, T0);
+        receiver.onPacket(inputAck2, T0);
+
+        // Three packets, but none needs an ACK: neither the "every 2" rule nor the 25 ms delay fires.
+        assertThat(receiver.poll(T0)).isEmpty();
+        assertThat(receiver.poll(T0 + 25 * MS)).isEmpty();
+        assertThat(receiver.nextDeadlineNanos(T0 + 25 * MS) - (T0 + 25 * MS)).isGreaterThan(25 * MS);
+
+        // The next real ACK carries them, so the agent's ranges have no holes.
+        UdpPacket a = tile(1);
+        UdpPacket inputAck3 = eightBytes(Type.INPUT_ACK, 3);
+        receiver.onPacket(a, T0 + 30 * MS);
+        receiver.onPacket(inputAck3, T0 + 50 * MS);
+        assertThat(receiver.poll(T0 + 50 * MS)).as("one packet needing an ACK").isEmpty();
+        List<byte[]> out = receiver.poll(T0 + 55 * MS);
+        assertThat(out).hasSize(1);
+        AckFrame f = ack(out.getFirst());
+        assertThat(f.packets()).containsExactly(new Range(inputAck1.number(), inputAck3.number()));
+        // The delay is measured from the newest packet that needed the ACK (the TILE), not from an INPUT_ACK.
+        assertThat(f.ackDelayMs()).isEqualTo(25);
+    }
 }

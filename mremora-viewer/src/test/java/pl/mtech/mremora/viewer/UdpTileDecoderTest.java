@@ -214,6 +214,7 @@ class UdpTileDecoderTest {
         assertThat(ended(4)).isTrue();
         assertThat(applied).containsExactly(1L, 2L);
         assertThat(dropped).containsExactly(3L, 4L);
+        assertThat(decoder.staleEpochDrops()).as("only the old epoch counts, not the broken size").isEqualTo(1);
         DecodedTiles last = received.getLast();
         assertThat(List.of(last.streamWidth(), last.streamHeight())).containsExactly(64, 32);
         assertThat(last.patches()).singleElement().satisfies(p -> assertThat(p.argb()).containsOnly(0xFF00FF00));
@@ -352,6 +353,85 @@ class UdpTileDecoderTest {
         Thread.sleep(200);
         assertThat(received).isEmpty();
         assertThat(applied).isEmpty();
+    }
+
+    @Test
+    void lateUdpAfterTcpEpochDropped() throws Exception {
+        start();
+        decoder.offer(solid(0, 128, 64, 1, 1, 0, 0, 64, 64, 0xFF0000));
+        assertThat(ended(1)).isTrue();
+
+        decoder.raiseEpoch(1); // TransportState(TCP, 1): the TCP picture of epoch 1 now owns the image
+        decoder.offer(solid(0, 128, 64, 2, 2, 0, 0, 64, 64, 0x00FF00)); // late UDP rect from before the fall
+        decoder.offer(solid(1, 128, 64, 3, 3, 64, 0, 64, 64, 0x0000FF)); // the next UDP epoch is taken
+
+        assertThat(ended(3)).isTrue();
+        assertThat(applied).containsExactly(1L, 3L);
+        assertThat(dropped).containsExactly(2L);
+        assertThat(received.stream().flatMap(t -> t.patches().stream()))
+                .noneSatisfy(p -> assertThat(p.argb()).contains(0xFF00FF00));
+        assertThat(decoder.staleEpochDrops()).as("stale-epoch drops").isEqualTo(1);
+    }
+
+    @Test
+    void raiseEpochNeverLowers() throws Exception {
+        start();
+        decoder.raiseEpoch(3);
+        decoder.raiseEpoch(1);
+
+        decoder.offer(solid(2, 128, 64, 1, 1, 0, 0, 64, 64, 0));
+        decoder.offer(solid(3, 128, 64, 2, 2, 0, 0, 64, 64, 0));
+
+        assertThat(ended(2)).isTrue();
+        assertThat(dropped).containsExactly(1L);
+        assertThat(applied).containsExactly(2L);
+    }
+
+    @Test
+    void batchOfOlderEpochPostedBeforeTheRaiseIsDropped() throws Exception {
+        LinkedBlockingQueue<Runnable> uiTasks = new LinkedBlockingQueue<>(); // the UI has not run it yet
+        start(() -> LARGEST_SCREEN, uiTasks::add, received::add);
+        decoder.offer(solid(0, 128, 64, 1, 1, 0, 0, 64, 64, 0xFF0000));
+        assertThat(poll(() -> !uiTasks.isEmpty(), WAIT)).isTrue();
+
+        decoder.raiseEpoch(1);
+        uiTasks.take().run();
+
+        assertThat(received).isEmpty();
+        assertThat(applied).isEmpty();
+        assertThat(dropped).containsExactly(1L);
+        assertThat(decoder.staleEpochDrops()).as("stale-epoch drops").isEqualTo(1);
+    }
+
+    @Test
+    void encodedQueueCapDropsOldest() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        start(heldUntil(release));
+        // 64x64 stream: at most 2 x 64 x 64 x 4 B = 32 KiB of encoded rectangles wait for the decoder.
+        long cap = 2L * 64 * 64 * 4;
+        decoder.offer(solid(0, 64, 64, 1, 1, 0, 0, 64, 64, 0)); // taken by the (held) decoder thread at once
+        assertThat(poll(() -> decoder.queuedRects() == 0, WAIT)).isTrue();
+        int[] noise = new java.util.Random(7).ints(64 * 64, 0, 0x1000000).toArray(); // does not compress
+        byte[] lossless = RectPixels.encodeLossless(noise, 64, 0, 0, 64, 64);
+        int perRect = lossless.length;
+        int fits = (int) (cap / perRect);
+        assertThat(fits).as("test setup").isBetween(1, 8);
+        int count = fits + 3;
+        for (int i = 0; i < count; i++) {
+            long id = 2 + i;
+            decoder.offer(new CompleteRect(0, 64, 64, id, id, 0, 0, 64, 64, TileFragment.LOSSLESS, lossless));
+        }
+
+        // The three oldest waiting rects were dropped at once, before the decoder ran.
+        assertThat(dropped).containsExactly(2L, 3L, 4L);
+        assertThat(decoder.queuedRects()).isEqualTo(fits);
+        assertThat(decoder.queuedBytes()).isEqualTo((long) fits * perRect).isLessThanOrEqualTo(cap);
+
+        release.countDown();
+        assertThat(ended(1 + count)).isTrue();
+        assertThat(dropped).containsExactly(2L, 3L, 4L);
+        assertThat(applied).hasSize(1 + fits).contains(1L, 1L + count);
+        assertThat(decoder.queuedBytes()).isZero();
     }
 
     private static byte[] jpegBytes(int w, int h) throws Exception {

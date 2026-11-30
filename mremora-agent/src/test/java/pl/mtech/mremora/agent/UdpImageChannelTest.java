@@ -383,6 +383,47 @@ class UdpImageChannelTest {
         assertThat(packets.get()).isEqualTo(UdpImageChannel.MAX_CONSECUTIVE_FAILURES);
     }
 
+    @Test
+    void ioFailuresAndLogicErrorsAreReportedApart() throws Exception {
+        AtomicInteger logic = new AtomicInteger();
+        AtomicInteger io = new AtomicInteger();
+        UdpImageChannel failingIo = supervisedChannel(SESSION + 2, logic, io);
+        onLoop(() -> {
+            failingIo.faults(new UdpImageChannel.Faults() {
+                @Override
+                public void beforePoll() {
+                    throw new IllegalStateException("injected poll failure");
+                }
+            });
+            return null;
+        });
+
+        failingIo.submit(solidFrame(0, 0, 0x111111));
+
+        assertThat(poll(() -> io.get() == 1)).isTrue(); // three polls in a row failed: I/O, a fall in v3
+        assertThat(failingIo.isClosed()).isTrue();
+        assertThat(logic.get()).isZero();
+
+        AtomicInteger logic2 = new AtomicInteger();
+        AtomicInteger io2 = new AtomicInteger();
+        UdpImageChannel rejecting = supervisedChannel(SESSION + 3, logic2, io2);
+
+        rejecting.submit(solidFrame(5, 0, 0x111111));
+        rejecting.submit(solidFrame(5, 64, 0x222222)); // the same captureSeq again: the sender rejects it
+
+        assertThat(poll(() -> logic2.get() == 1)).isTrue(); // a logic error still ends the session
+        assertThat(rejecting.isClosed()).isTrue();
+        assertThat(io2.get()).isZero();
+    }
+
+    /** A channel with separate failure callbacks on a link of its own (not attached: nothing reaches the socket). */
+    private UdpImageChannel supervisedChannel(int sessionId, AtomicInteger logic, AtomicInteger io) throws Exception {
+        UdpSessionLink own = new UdpSessionLink(endpoint, sessionId, new byte[32], System::nanoTime,
+                Duration.ofSeconds(60), mode -> { });
+        return onLoop(() -> new UdpImageChannel(own, new UdpImageSender(own.peer(), System.nanoTime()),
+                UdpImageStats.ZERO, s -> { }, logic::incrementAndGet, io::incrementAndGet));
+    }
+
     // --- helpers ---
 
     private void faults(UdpImageChannel.Faults f) throws Exception {

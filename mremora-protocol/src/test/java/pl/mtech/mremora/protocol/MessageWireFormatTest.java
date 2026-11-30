@@ -9,6 +9,8 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import pl.mtech.mremora.protocol.input.InputEvent;
+import pl.mtech.mremora.protocol.input.NumberedInput;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -75,9 +77,21 @@ class MessageWireFormatTest {
                 Arguments.of(new StreamConfig(1600, 900), new int[] {
                         0x00, 0x00, 0x00, 0x06, 0x23, 0x00, 0x06, 0x40, 0x03, 0x84}),
                 Arguments.of(new TransportState(TransportState.Mode.TCP, 0), new int[] {
-                        0x00, 0x00, 0x00, 0x05, 0x33, 0x00, 0x01, 0x00, 0x00}),
+                        0x00, 0x00, 0x00, 0x06, 0x33, 0x00, 0x01, 0x00, 0x00, 0x00}),
                 Arguments.of(new TransportState(TransportState.Mode.UDP, 0x0102), new int[] {
-                        0x00, 0x00, 0x00, 0x05, 0x33, 0x00, 0x02, 0x01, 0x02}),
+                        0x00, 0x00, 0x00, 0x06, 0x33, 0x00, 0x02, 0x01, 0x02, 0x00}),
+                Arguments.of(new TransportState(TransportState.Mode.TCP, 3, true, false), new int[] {
+                        0x00, 0x00, 0x00, 0x06, 0x33, 0x00, 0x01, 0x00, 0x03, 0x01}),   // udpFailed
+                Arguments.of(new TransportState(TransportState.Mode.TCP, 4, true, true), new int[] {
+                        0x00, 0x00, 0x00, 0x06, 0x33, 0x00, 0x01, 0x00, 0x04, 0x03}),   // udpFailed + reduced
+                Arguments.of(new InputEvents(6, List.of(new NumberedInput(7, new InputEvent.Move(1, 2)))), new int[] {
+                        0x00, 0x00, 0x00, 0x18, 0x24, 0x00,
+                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06,         // prev (final review C-1)
+                        0x01,                                                   // count
+                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07,         // number
+                        0x01, 0x00, 0x01, 0x00, 0x02}),                         // MOVE x=1 y=2
+                Arguments.of(new InputAck(7), new int[] {
+                        0x00, 0x00, 0x00, 0x0A, 0x25, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07}),
                 Arguments.of(new UdpSetup(7420, 0x0A0B0C0D, sequentialKey()), udpSetupFrame()));
     }
 

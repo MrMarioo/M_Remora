@@ -24,12 +24,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import pl.mtech.mremora.protocol.Bye;
 import pl.mtech.mremora.protocol.Hello;
 import pl.mtech.mremora.protocol.ScreenInfo;
 import pl.mtech.mremora.protocol.TransportState;
 import pl.mtech.mremora.protocol.UdpSetup;
+import pl.mtech.mremora.protocol.netty.ImpairmentSwitch;
 import pl.mtech.mremora.protocol.netty.LinkImpairment;
 import pl.mtech.mremora.protocol.netty.MessagePipeline;
 import pl.mtech.mremora.protocol.udp.UdpImageSender;
@@ -42,8 +45,11 @@ import pl.mtech.mremora.protocol.udp.UdpImageSender;
  * died since): after {@code Hello} and {@code ScreenInfo} the agent sends {@code UdpSetup}, runs the UDP probe phase
  * of a {@link UdpSessionLink} and, once it decided, announces the transport and only then starts capturing: a
  * successful probe round trip gives {@code TransportState(UDP, 0)} and the picture as {@code TILE} packets through a
- * {@link UdpImageChannel}; otherwise {@code TransportState(TCP, 0)} and the v2 tile stream over TCP. If UDP dies
- * later in the session, the picture stands still (falling back is a later stage; v3 is off by default).
+ * {@link UdpImageChannel}; otherwise {@code TransportState(TCP, 0)} and the v2 tile stream over TCP. From the
+ * decision on, a {@link TransportSupervisor} (ticked by the link) watches the session: when UDP stops making progress,
+ * its I/O fails or the agent's UDP socket dies, the live session falls back to TCP at a reduced resolution
+ * ({@link AgentSession#switchTransport}), and returns to UDP (full resolution, a new {@link UdpImageChannel}) once
+ * full-size probes prove the path again; a dead socket rules out a return for the rest of the session.
  *
  * <p>All mutable state, including {@link PairingCodes}, lives on the one worker event-loop thread; the UDP socket
  * runs on that same thread.
@@ -77,7 +83,11 @@ public final class AgentServer implements AutoCloseable {
 
     // Set before start(); read on the event loop afterwards.
     private LinkImpairment udpImpairment = LinkImpairment.NONE;
+    /** Created by {@link #udpSwitch()}; {@code null} keeps the pipeline unimpaired. */
+    private ImpairmentSwitch udpSwitch;
     private Duration udpStartupTimeout = UdpStartup.TIMEOUT;
+    private SupervisorTimings supervisorTimings = SupervisorTimings.DEFAULT;
+    private UdpImageChannel.Faults udpImageFaults = UdpImageChannel.Faults.NONE;
 
     private EventLoopGroup boss;
     private EventLoopGroup worker;
@@ -87,6 +97,13 @@ public final class AgentServer implements AutoCloseable {
     /** {@code null} without UDP: v3 disabled by config, or the bind failed. */
     private volatile UdpEndpoint udp;
     private volatile TransportState.Mode lastUdpOutcome;
+    /** Switches of the latest v3 session's supervisor, in order; written on the event loop, read anywhere. */
+    private final List<TransportSupervisor.Switch> switches = new CopyOnWriteArrayList<>();
+    /** The latest v3 session's transport; {@code null} before its supervisor started. */
+    private volatile TransportSupervisor.State currentTransport;
+    /** Input batches the latest v3 session accepted over UDP ({@code INPUT}) and over TCP ({@code InputEvents}). */
+    private final AtomicLong inputBatchesUdp = new AtomicLong();
+    private final AtomicLong inputBatchesTcp = new AtomicLong();
     /** Latest snapshot of the UDP image path; written on the event loop, read anywhere. */
     private volatile UdpImageStats imageStats = UdpImageStats.ZERO;
 
@@ -123,7 +140,7 @@ public final class AgentServer implements AutoCloseable {
             if (config.maxProtocolVersion() >= 3) {
                 // Same number as TCP; with port 0 both pick their own free port. Bound first, so no viewer can
                 // be admitted before the endpoint is known. A failed bind logs a WARNING and caps us at v2.
-                udp = UdpEndpoint.bind(worker, config.port(), udpImpairment).orElse(null);
+                udp = UdpEndpoint.bind(worker, config.port(), udpImpairment, udpSwitch).orElse(null);
             }
             serverChannel = new ServerBootstrap()
                     .group(boss, worker)
@@ -178,6 +195,9 @@ public final class AgentServer implements AutoCloseable {
         }
         udp = null;
         LOG.log(Level.ERROR, "UDP socket closed unexpectedly, offering at most protocol v2 from now on");
+        if (udpLink != null) {
+            udpLink.udpGone(); // the live session falls back to TCP for good
+        }
     }
 
     /** Tests: the UDP endpoint, {@code null} when the server runs without UDP. */
@@ -203,6 +223,21 @@ public final class AgentServer implements AutoCloseable {
     }
 
     /**
+     * Runtime switches of the UDP socket (block a direction, drop large datagrams). Calling this before
+     * {@link #start()} installs the impairment handler even without a {@link LinkImpairment}; without the call the
+     * pipeline is unimpaired. Testy / tryb deweloperski.
+     *
+     * @throws IllegalStateException once started
+     */
+    public synchronized ImpairmentSwitch udpSwitch() {
+        requireNotStarted();
+        if (udpSwitch == null) {
+            udpSwitch = new ImpairmentSwitch();
+        }
+        return udpSwitch;
+    }
+
+    /**
      * Before {@link #start()}: how long a v3 session waits for a UDP round trip, default {@link UdpStartup#TIMEOUT}.
      * For tests and developer mode.
      *
@@ -211,6 +246,55 @@ public final class AgentServer implements AutoCloseable {
     public synchronized void udpStartupTimeout(Duration timeout) {
         requireNotStarted();
         this.udpStartupTimeout = Objects.requireNonNull(timeout, "timeout");
+    }
+
+    /**
+     * Before {@link #start()}: the times of each v3 session's {@link TransportSupervisor}, default
+     * {@link SupervisorTimings#DEFAULT}. For tests and developer mode.
+     *
+     * @throws IllegalStateException once started
+     */
+    public synchronized void supervisorTimings(SupervisorTimings timings) {
+        requireNotStarted();
+        this.supervisorTimings = Objects.requireNonNull(timings, "timings");
+    }
+
+    /**
+     * Before {@link #start()}: fault injection for every later UDP image channel (called on the event loop). Tests.
+     *
+     * @throws IllegalStateException once started
+     */
+    synchronized void udpImageFaults(UdpImageChannel.Faults faults) {
+        requireNotStarted();
+        this.udpImageFaults = Objects.requireNonNull(faults, "faults");
+    }
+
+    /**
+     * The switches of the latest v3 session's supervisor so far, in order (a copy). Diagnostics and tests (e.g. viewer
+     * end-to-end tests in another package). Any thread.
+     */
+    public List<TransportSupervisor.Switch> transportSwitches() {
+        return List.copyOf(switches);
+    }
+
+    /** The latest v3 session's transport; empty until its supervisor started. Diagnostics and tests. Any thread. */
+    public Optional<TransportSupervisor.State> currentTransport() {
+        return Optional.ofNullable(currentTransport);
+    }
+
+    /**
+     * {@code INPUT} batches (decoded, handed to the session's input) of the latest v3 session over UDP so far. Testy
+     * i diagnostyka (e.g. viewer end-to-end tests in another package). Any thread.
+     */
+    public long inputBatchesUdp() {
+        return inputBatchesUdp.get();
+    }
+
+    /**
+     * {@code InputEvents} batches of the latest v3 session accepted over TCP so far. Testy i diagnostyka. Any thread.
+     */
+    public long inputBatchesTcp() {
+        return inputBatchesTcp.get();
     }
 
     /**
@@ -338,6 +422,10 @@ public final class AgentServer implements AutoCloseable {
         UdpSessionLink link = null;
         if (version >= 3) {
             lastUdpOutcome = null;
+            switches.clear();
+            currentTransport = null;
+            inputBatchesUdp.set(0);
+            inputBatchesTcp.set(0);
             int sessionId = random.nextInt();
             byte[] key = new byte[UdpSetup.KEY_LENGTH];
             random.nextBytes(key);
@@ -356,7 +444,7 @@ public final class AgentServer implements AutoCloseable {
             endpoint.detach(sessionLink); // also closes it: no decision, no probe after the end
         };
         AgentSession s = new AgentSession(ch, capturer, injector, config.maxFps(), version, onEnd,
-                () -> sessionEnded(ch));
+                () -> sessionEnded(ch), inputBatchesTcp::incrementAndGet);
         session = s;
         shownCode = null;
         ctx.pipeline().replace(ctx.handler(), "session", s);
@@ -364,6 +452,10 @@ public final class AgentServer implements AutoCloseable {
             s.start();
         } else {
             try {
+                sessionLink.onInput((batch, ack) -> { // before attach: no INPUT can arrive without a handler
+                    inputBatchesUdp.incrementAndGet();
+                    s.acceptInput(batch.prev(), batch.events(), ack);
+                });
                 // Back to back on the loop: no datagram or timer can fall between attach and start.
                 udpLink = sessionLink;
                 endpoint.attach(sessionLink);
@@ -405,20 +497,93 @@ public final class AgentServer implements AutoCloseable {
         AgentSession s = session;
         UdpSessionLink link = udpLink;
         if (mode != TransportState.Mode.UDP || link == null) {
-            s.announceAndStart(new TransportState(TransportState.Mode.TCP, 0));
+            s.announceAndStart(new TransportState(TransportState.Mode.TCP, 0)); // no flags: UDP never carried it
+            supervise(s, link, TransportSupervisor.State.TCP_START);
             return;
         }
         UdpImageChannel image;
         try {
-            // On the link's loop (this one), over the link's peer: probes and fragments share one numbering.
-            image = new UdpImageChannel(link, new UdpImageSender(link.peer(), System.nanoTime()), imageStats,
-                    this::publishUdpImageStats, () -> s.end(AGENT_ERROR));
+            image = newUdpImage(s, link); // on the link's loop: this one
         } catch (RuntimeException e) {
             LOG.log(Level.ERROR, "Starting the picture over UDP failed", e);
             s.end(AGENT_ERROR);
             return;
         }
         s.announceAndStartUdp(image);
+        supervise(s, link, TransportSupervisor.State.UDP);
+    }
+
+    /** Event loop: starts the transport supervisor of session {@code s} in {@code initial}, ticked by {@code link}. */
+    private void supervise(AgentSession s, UdpSessionLink link, TransportSupervisor.State initial) {
+        if (link == null) {
+            return;
+        }
+        TransportSupervisor supervisor = new TransportSupervisor(initial, supervisorTimings, System.nanoTime());
+        currentTransport = initial;
+        try {
+            // The latest decided switch: an aborted return is handed back only while it still is the latest.
+            TransportSupervisor.Switch[] latest = new TransportSupervisor.Switch[1];
+            link.supervise(supervisor, s::tcpFrameOutstanding, sw -> {
+                latest[0] = sw;
+                transportSwitched(s, link, supervisor, sw, latest);
+            });
+        } catch (RuntimeException e) {
+            LOG.log(Level.ERROR, "Starting the transport supervisor failed", e);
+            s.end(AGENT_ERROR);
+        }
+    }
+
+    /**
+     * Event loop: the supervisor of session {@code s} decided {@code sw}; the session's picture follows it. The switch
+     * is recorded ({@link #transportSwitches()}, {@link #currentTransport()}) only once the picture moved; a cancelled
+     * return goes back to the supervisor ({@link TransportSupervisor#returnAborted}).
+     */
+    private void transportSwitched(AgentSession s, UdpSessionLink link, TransportSupervisor supervisor,
+                                   TransportSupervisor.Switch sw, TransportSupervisor.Switch[] latest) {
+        if (session != s) {
+            return;
+        }
+        AgentSession.UdpPicture udpPicture = () -> link.eventLoop().submit(() -> newUdpImage(s, link)).get();
+        s.switchTransport(sw.to(), supervisor.cap(), udpPicture, outcome -> {
+            switch (outcome) {
+                case DONE -> {
+                    switches.add(sw);
+                    currentTransport = sw.to();
+                    LOG.log(Level.INFO, "Transport switch: picture now over {0}", sw.to());
+                }
+                case UNCHANGED -> currentTransport = sw.to();
+                case ABORTED -> link.eventLoop().execute(() -> {
+                    if (latest[0] == sw) { // not a stale abort of a return the supervisor already left
+                        supervisor.returnAborted(System.nanoTime());
+                    }
+                });
+                case FAILED -> { }
+            }
+        });
+    }
+
+    /**
+     * Event loop of {@code link}: a new picture over UDP for session {@code s}, over the link's peer (one packet
+     * numbering), its rectIds continuing those of the link's last image channel. A logic error of the picture ends
+     * the session; failing I/O falls back to TCP.
+     */
+    private UdpImageChannel newUdpImage(AgentSession s, UdpSessionLink link) {
+        UdpImageChannel image = new UdpImageChannel(link,
+                new UdpImageSender(link.peer(), link.nextRectId(), System.nanoTime(),
+                        supervisorTimings.stall().toNanos()), imageStats,
+                this::publishUdpImageStats, () -> s.end(AGENT_ERROR), link::udpFailure);
+        image.faults(udpImageFaults);
+        return image;
+    }
+
+    /** Tests: the current session, {@code null} without one. Event loop. */
+    AgentSession sessionOnLoop() {
+        return session;
+    }
+
+    /** Tests: the worker event loop (sessions and the UDP socket); {@code null} before {@link #start()}. */
+    EventLoop eventLoop() {
+        return loop;
     }
 
     /** Event loop: the session on {@code ch} ended and released its buttons; wait for the next viewer. */

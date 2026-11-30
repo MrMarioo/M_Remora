@@ -15,7 +15,10 @@ final class SendPacer {
     static final long MIN_BPS = 500_000L;
     static final long MAX_BPS = 200_000_000L;
     static final long ADD_BPS = 500_000L;
+    /** Minimum bucket capacity. */
     static final int BURST_BYTES = 16 * 1024;
+    /** Longest expected timer lateness the bucket should absorb. */
+    static final long MAX_TIMER_SLACK_NANOS = 20_000_000L;
 
     private static final double NANOS_PER_SECOND = 1_000_000_000d;
 
@@ -30,6 +33,16 @@ final class SendPacer {
         this.lastRefillNanos = nowNanos;
     }
 
+    /**
+     * Bucket capacity: what the current rate produces in {@link #MAX_TIMER_SLACK_NANOS}, at least {@link #BURST_BYTES}.
+     * A coarse OS timer (Windows ~15.6 ms) wakes the sender late; a fixed 16 KiB cap would then cap throughput at
+     * about 16 KiB per tick (~8 Mbit/s).
+     */
+    int burstBytes() {
+        long slack = (long) (rate / 8d * MAX_TIMER_SLACK_NANOS / NANOS_PER_SECOND);
+        return (int) Math.max(BURST_BYTES, slack);
+    }
+
     long rateBitsPerSecond() {
         return rate;
     }
@@ -37,7 +50,7 @@ final class SendPacer {
     /** Nanoseconds to wait before {@code bytes} may be sent; 0 means now. */
     long nanosUntilAllowed(int bytes, long nowNanos) {
         refill(nowNanos);
-        double need = Math.min(bytes, BURST_BYTES);
+        double need = Math.min(bytes, burstBytes());
         if (tokens >= need) {
             return 0;
         }
@@ -47,7 +60,7 @@ final class SendPacer {
     /** Takes {@code bytes} from the bucket (may go into debt when sending a packet larger than the balance). */
     void consumed(int bytes, long nowNanos) {
         refill(nowNanos);
-        tokens = Math.max(-BURST_BYTES, tokens - bytes);
+        tokens = Math.max(-burstBytes(), tokens - bytes);
     }
 
     /**
@@ -95,7 +108,7 @@ final class SendPacer {
             return;
         }
         lastRefillNanos = nowNanos;
-        tokens = Math.min(BURST_BYTES, tokens + dt * (rate / 8d) / NANOS_PER_SECOND);
+        tokens = Math.min(burstBytes(), tokens + dt * (rate / 8d) / NANOS_PER_SECOND);
     }
 
     private static long clamp(double bps) {

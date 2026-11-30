@@ -57,17 +57,19 @@ public final class UdpImageReceiver {
     }
 
     /**
-     * Handles an opened packet of the agent. {@code TILE} and {@code PROBE} are recorded for the next ACK;
-     * a {@code TILE} fragment goes to the assembler.
+     * Handles an opened packet of the agent. Every packet number (also {@code INPUT_ACK}, {@code PROBE_REPLY}) goes
+     * into the ACK ranges, so the agent's ranges have no holes; only {@code TILE} and {@code PROBE} need an ACK
+     * (count toward the {@value #ACK_EVERY_PACKETS}-packet rule, start the delay timer, time the ACK delay).
+     * A {@code TILE} fragment goes to the assembler.
      *
      * @return the rectangle this fragment completed
      */
     public Optional<CompleteRect> onPacket(UdpPacket p, long nowNanos) {
+        packets.add(p.number());
+        packets.removeBelow(packets.max() - REMEMBER);
         if (p.type() != Type.TILE && p.type() != Type.PROBE) {
             return Optional.empty();
         }
-        packets.add(p.number());
-        packets.removeBelow(packets.max() - REMEMBER);
         if (unacked == 0) {
             firstUnackedNanos = nowNanos;
         }

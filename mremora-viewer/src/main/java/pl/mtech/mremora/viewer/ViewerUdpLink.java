@@ -16,6 +16,7 @@ import io.netty.util.concurrent.ScheduledFuture;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
@@ -23,8 +24,11 @@ import java.util.OptionalLong;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
+import java.util.function.LongConsumer;
+import pl.mtech.mremora.protocol.TransportState;
 import pl.mtech.mremora.protocol.UdpSetup;
 import pl.mtech.mremora.protocol.netty.ImpairedDatagramHandler;
+import pl.mtech.mremora.protocol.netty.ImpairmentSwitch;
 import pl.mtech.mremora.protocol.netty.LinkImpairment;
 import pl.mtech.mremora.protocol.udp.CompleteRect;
 import pl.mtech.mremora.protocol.udp.UdpImageReceiver;
@@ -36,13 +40,20 @@ import pl.mtech.mremora.protocol.udp.UdpPeer;
  * The viewer's end of the signed UDP channel of one v3 session. The socket is connected to the agent's address, so
  * the system drops datagrams from anyone else. Probes the agent at once, then every {@link UdpPeer#PROBE_FAST} until
  * the first {@code PROBE_REPLY}, then every {@link UdpPeer#PROBE_SLOW} (NAT keepalive), and answers every agent
- * {@code PROBE}.
+ * {@code PROBE}. Once the session announces the picture's transport ({@link #transportMode}): over TCP a full-size
+ * probe ({@link UdpPeer#FULL_PROBE_LENGTH}, a 1200-byte datagram: the viewer's half of the agent's return test) at
+ * once and every {@link #TCP_PROBE}, whether or not a reply came yet; over UDP small ones every
+ * {@link UdpPeer#PROBE_SLOW}.
  *
  * <p>The picture (protocol v3, image over UDP): {@code TILE} fragments go to a {@link UdpImageReceiver}, every
  * rectangle it completes to the rectangle sink (on the event loop); the caller reports how each ended with
  * {@link #applied} or {@link #dropped}, and the receiver's {@code ACK}s tell the agent. The {@code ACK}s are sent at
  * the receiver's {@link UdpImageReceiver#nextDeadlineNanos deadlines} by a one-shot timer, re-armed after every
- * opened packet and every report. Agent {@code PROBE}s are answered and acknowledged.
+ * opened packet and every report. Agent {@code PROBE}s are answered and acknowledged. Every authenticated agent
+ * packet goes into the receiver's ACK ranges (only {@code TILE} and {@code PROBE} make an ACK due).
+ *
+ * <p>Input (protocol v3): {@link #sendInput} sends an {@code INPUT} packet; each {@code INPUT_ACK} (u64 big-endian)
+ * goes to the {@link #onInputAck input ack sink}, on the event loop.
  *
  * <p>Inbound datagrams are checked in the order of the plan (codec: length, magic, direction, session, type, MAC;
  * then the replay window), each opened exactly once, and anything invalid is dropped silently; no per-packet error
@@ -53,7 +64,8 @@ import pl.mtech.mremora.protocol.udp.UdpPeer;
  * <p>A throw of the receiver while polling it (ACKs, assembly expiry) or while handling an opened packet is logged
  * (the first of a streak as an ERROR, the rest at DEBUG); a poll is retried {@value #RETRY_NANOS} ns later.
  * {@value #MAX_CONSECUTIVE_FAILURES} consecutive failures of the same kind (a success of that kind resets its count)
- * close the link and call {@code onFailure} once, which ends the session.
+ * close the link and call {@code onFailure} once (the session goes on over TCP: the agent falls back when its UDP
+ * picture stops being acknowledged).
  */
 final class ViewerUdpLink implements AutoCloseable {
 
@@ -61,8 +73,20 @@ final class ViewerUdpLink implements AutoCloseable {
     private static final Duration CLOSE_WAIT = Duration.ofSeconds(5);
     /** Retry delay of the poll timer when polling the receiver failed. */
     static final long RETRY_NANOS = 25_000_000L;
-    /** Consecutive failures of polling, or of handling packets, that end the session. */
+    /** Consecutive failures of polling, or of handling packets, that close the link. */
     static final int MAX_CONSECUTIVE_FAILURES = 3;
+    /** Probe interval while the picture goes over TCP: full-size probes, the viewer's half of the return test. */
+    static final Duration TCP_PROBE = Duration.ofSeconds(2);
+    /** {@link #TCP_PROBE} unless a test scales it ({@link #tcpProbeInterval}); read when a link (re)schedules. */
+    private static volatile Duration tcpProbe = TCP_PROBE;
+
+    /**
+     * Tests: the TCP-mode probe interval of links scheduling from now on (to match an agent whose
+     * {@code SupervisorTimings} are scaled: its round needs a viewer probe within 1.5 x its tcpProbe).
+     */
+    static void tcpProbeInterval(Duration interval) {
+        tcpProbe = Objects.requireNonNull(interval, "interval");
+    }
 
     /** Tests: fault injection in front of the receiver calls; event loop. */
     interface Faults {
@@ -94,6 +118,11 @@ final class ViewerUdpLink implements AutoCloseable {
     private int packetFailures;
     private boolean failed;
     private volatile Faults faults = Faults.NONE;
+    /** Gets every {@code INPUT_ACK}'s highest applied number; event loop. */
+    private volatile LongConsumer inputAcks = highestApplied -> { };
+
+    /** The picture's transport as last announced; {@code null} before the first. Event loop. */
+    private TransportState.Mode mode;
 
     // Written on the event loop only, read anywhere.
     private volatile boolean established;
@@ -133,11 +162,21 @@ final class ViewerUdpLink implements AutoCloseable {
      *
      * @param agent     the agent's UDP address (its host and {@code setup.udpPort()})
      * @param rects     gets every completed rectangle of the picture, on the event loop; must not block
-     * @param onFailure run once on the event loop when the receiver failed persistently (the link is closed by then);
-     *                  the session must end
+     * @param onFailure run once on the event loop when the receiver failed persistently (the link is closed by then)
      */
     static ViewerUdpLink open(EventLoopGroup group, InetSocketAddress agent, UdpSetup setup,
                               LinkImpairment impairment, Consumer<CompleteRect> rects, Runnable onFailure) {
+        return open(group, agent, setup, impairment, null, rects, onFailure);
+    }
+
+    /**
+     * Like {@link #open(EventLoopGroup, InetSocketAddress, UdpSetup, LinkImpairment, Consumer, Runnable)}; a
+     * non-null {@code switches} installs the impairment handler even for {@link LinkImpairment#NONE}, so tests can
+     * block and restore the socket at runtime.
+     */
+    static ViewerUdpLink open(EventLoopGroup group, InetSocketAddress agent, UdpSetup setup,
+                              LinkImpairment impairment, ImpairmentSwitch switches, Consumer<CompleteRect> rects,
+                              Runnable onFailure) {
         Objects.requireNonNull(group, "group");
         Objects.requireNonNull(agent, "agent");
         Objects.requireNonNull(setup, "setup");
@@ -151,8 +190,9 @@ final class ViewerUdpLink implements AutoCloseable {
                 .handler(new ChannelInitializer<DatagramChannel>() {
                     @Override
                     protected void initChannel(DatagramChannel c) {
-                        if (!impairment.equals(LinkImpairment.NONE)) {
-                            c.pipeline().addLast("impairment", new ImpairedDatagramHandler(impairment));
+                        if (switches != null || !impairment.equals(LinkImpairment.NONE)) {
+                            c.pipeline().addLast("impairment", new ImpairedDatagramHandler(impairment,
+                                    switches == null ? new ImpairmentSwitch() : switches));
                         }
                         c.pipeline().addLast("udp", receiver);
                     }
@@ -214,6 +254,49 @@ final class ViewerUdpLink implements AutoCloseable {
         }
     }
 
+    /**
+     * Sets where each {@code INPUT_ACK} of the agent goes (its highest applied input number), called on the event
+     * loop; ignored until set. Any thread; set it on the event loop right after {@link #open} to miss none.
+     */
+    void onInputAck(LongConsumer sink) {
+        inputAcks = Objects.requireNonNull(sink, "sink");
+    }
+
+    /**
+     * Event loop only: sends an encoded input batch as an {@code INPUT} packet.
+     *
+     * @return {@code false} when the socket is not (yet, or any more) usable; nothing was sent
+     */
+    boolean sendInput(byte[] payload) {
+        Objects.requireNonNull(payload, "payload");
+        if (closing || !channel.isActive()) {
+            return false;
+        }
+        send(peer.seal(UdpPacket.Type.INPUT, payload));
+        return true;
+    }
+
+    /**
+     * The session's picture now goes over {@code mode} (its latest {@code TransportState}): sets the probe cadence and
+     * size (see the class description). Any thread; ignored once closing.
+     */
+    void transportMode(TransportState.Mode mode) {
+        Objects.requireNonNull(mode, "mode");
+        try {
+            loop.execute(() -> {
+                if (closing || mode == this.mode) {
+                    return;
+                }
+                this.mode = mode;
+                if (channel.isActive()) {
+                    scheduleCadence(mode == TransportState.Mode.TCP); // a full probe at once: the return test starts
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // The event loop is gone: so is the session.
+        }
+    }
+
     /** Tests: replaces the fault injection ({@link Faults#NONE} by default). Any thread. */
     void faults(Faults f) {
         faults = Objects.requireNonNull(f, "faults");
@@ -242,9 +325,22 @@ final class ViewerUdpLink implements AutoCloseable {
         if (closing || !channel.isActive()) {
             return;
         }
-        sendProbe();
-        scheduleProbes(UdpPeer.PROBE_FAST);
+        scheduleCadence(true);
         service(false);
+    }
+
+    /**
+     * Event loop: (re)schedules the probes for the current mode - TCP: {@link #TCP_PROBE}; UDP or once a reply came:
+     * {@link UdpPeer#PROBE_SLOW}; before both: {@link UdpPeer#PROBE_FAST}. The size follows the mode in
+     * {@link #sendProbe}.
+     */
+    private void scheduleCadence(boolean probeNow) {
+        if (probeNow) {
+            sendProbe();
+        }
+        Duration interval = mode == TransportState.Mode.TCP ? tcpProbe
+                : mode == TransportState.Mode.UDP || established ? UdpPeer.PROBE_SLOW : UdpPeer.PROBE_FAST;
+        scheduleProbes(interval);
     }
 
     private void scheduleProbes(Duration interval) {
@@ -321,7 +417,7 @@ final class ViewerUdpLink implements AutoCloseable {
             LOG.log(count == 1 ? Level.ERROR : Level.DEBUG, what + " (retrying)", e);
             return false;
         }
-        LOG.log(Level.ERROR, what + " " + count + " times in a row; ending the session", e);
+        LOG.log(Level.ERROR, what + " " + count + " times in a row; closing UDP, the session goes on over TCP", e);
         if (!failed) {
             failed = true;
             close(); // on the event loop: does not wait; nothing is handled or sent afterwards
@@ -343,7 +439,8 @@ final class ViewerUdpLink implements AutoCloseable {
             return;
         }
         try {
-            send(peer.probe(System.nanoTime()));
+            long now = System.nanoTime();
+            send(mode == TransportState.Mode.TCP ? peer.probe(now, UdpPeer.FULL_PROBE_LENGTH) : peer.probe(now));
         } catch (RuntimeException e) { // a throw would silently cancel the periodic task
             LOG.log(Level.WARNING, "Sending a UDP probe failed", e);
         }
@@ -378,11 +475,19 @@ final class ViewerUdpLink implements AutoCloseable {
                     peer.answer(p).ifPresent(this::send);
                     receiver.onPacket(p, System.nanoTime()); // a probe asks for an ACK too
                 }
-                // Empty unless it echoes one of our probes.
-                case PROBE_REPLY -> peer.rttOf(p, System.nanoTime()).ifPresent(this::roundTrip);
+                case PROBE_REPLY -> {
+                    // Empty unless it echoes one of our probes.
+                    peer.rttOf(p, System.nanoTime()).ifPresent(this::roundTrip);
+                    receiver.onPacket(p, System.nanoTime()); // ranged only: needs no ACK
+                }
                 case TILE -> receiver.onPacket(p, System.nanoTime()).ifPresent(this::deliver);
-                case ACK -> {
-                    // The agent never acknowledges: nothing to do.
+                case INPUT_ACK -> {
+                    receiver.onPacket(p, System.nanoTime()); // ranged only: needs no ACK
+                    inputAck(p.payload());
+                }
+                case ACK, INPUT -> {
+                    // Never sent by the agent: only ranged.
+                    receiver.onPacket(p, System.nanoTime());
                 }
             }
             packetFailures = 0;
@@ -392,6 +497,23 @@ final class ViewerUdpLink implements AutoCloseable {
             }
         }
         service(false);
+    }
+
+    /** Event loop: an {@code INPUT_ACK} payload is a u64; anything else (or a number >= 2^63) is ignored. */
+    private void inputAck(byte[] payload) {
+        if (payload.length != Long.BYTES) {
+            LOG.log(Level.DEBUG, "Ignoring an INPUT_ACK of {0} bytes", payload.length);
+            return;
+        }
+        long highestApplied = ByteBuffer.wrap(payload).getLong();
+        if (highestApplied < 0) {
+            return;
+        }
+        try {
+            inputAcks.accept(highestApplied);
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "Input ack sink failed", e);
+        }
     }
 
     private void deliver(CompleteRect rect) {
@@ -407,7 +529,7 @@ final class ViewerUdpLink implements AutoCloseable {
         lastRttNanos = rttNanos;
         if (!established) {
             established = true;
-            scheduleProbes(UdpPeer.PROBE_SLOW);
+            scheduleCadence(false); // a TCP cadence stays as it is
         }
     }
 

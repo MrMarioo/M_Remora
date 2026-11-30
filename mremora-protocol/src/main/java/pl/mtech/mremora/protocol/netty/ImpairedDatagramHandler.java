@@ -36,6 +36,7 @@ public final class ImpairedDatagramHandler extends ChannelDuplexHandler {
     public static final int QUEUE_BYTES = 64 * 1024;
 
     private final LinkImpairment impairment;
+    private final ImpairmentSwitch switches;
     private final Random random;
     /** Packets waiting on a scheduled task; touched only on the event loop. */
     private final Set<Held> held = new LinkedHashSet<>();
@@ -45,7 +46,13 @@ public final class ImpairedDatagramHandler extends ChannelDuplexHandler {
     private final AtomicLong droppedOutbound = new AtomicLong();
 
     public ImpairedDatagramHandler(LinkImpairment impairment) {
+        this(impairment, new ImpairmentSwitch());
+    }
+
+    /** Blocks a direction when the static {@code impairment} <em>or</em> the runtime {@code switches} say so. */
+    public ImpairedDatagramHandler(LinkImpairment impairment, ImpairmentSwitch switches) {
         this.impairment = impairment;
+        this.switches = switches;
         this.random = new Random(impairment.seed());
     }
 
@@ -70,7 +77,7 @@ public final class ImpairedDatagramHandler extends ChannelDuplexHandler {
             super.channelRead(ctx, msg);
             return;
         }
-        if (impairment.blockInbound() || lost()) {
+        if (impairment.blockInbound() || switches.dropsInbound(packet.content().readableBytes()) || lost()) {
             packet.release();
             droppedInbound.incrementAndGet();
             return;
@@ -89,7 +96,7 @@ public final class ImpairedDatagramHandler extends ChannelDuplexHandler {
             super.write(ctx, msg, promise);
             return;
         }
-        if (impairment.blockOutbound() || lost()) {
+        if (impairment.blockOutbound() || switches.dropsOutbound(packet.content().readableBytes()) || lost()) {
             packet.release();
             droppedOutbound.incrementAndGet();
             promise.setSuccess();

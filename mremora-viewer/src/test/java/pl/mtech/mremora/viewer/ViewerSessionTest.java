@@ -102,8 +102,14 @@ class ViewerSessionTest {
 
     /** Opens a session of {@code version} to {@code agent}, which shows a {@code width x height} screen. */
     private ViewerSession openToFake(FakeAgent agent, int version, int width, int height) throws Exception {
+        return openToFake(agent, version, width, height, UI);
+    }
+
+    /** Like {@link #openToFake(FakeAgent, int, int, int)}, running the listener calls on {@code ui}. */
+    private ViewerSession openToFake(FakeAgent agent, int version, int width, int height, Executor ui)
+            throws Exception {
         CompletableFuture<ViewerSession> future =
-                ViewerSession.open("127.0.0.1", agent.port(), "123456", version, UI, listener);
+                ViewerSession.open("127.0.0.1", agent.port(), "123456", version, ui, listener);
         agent.handshake(version, new ScreenInfo(width, height, 100), WAIT);
         ViewerSession session = future.get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
         sessions.add(session);
@@ -381,11 +387,86 @@ class ViewerSessionTest {
             });
             assertThat(sender.admitsCapture()).isTrue();
             // The UDP picture is never acknowledged over TCP: a sentinel shows everything sent before it.
-            session.input().setViewport(Viewport.fit(32, 16, 32, 16));
-            session.input().moved(1, 1);
-            assertThat(receiveUntil(agent, MouseMove.class)).noneMatch(FrameAck.class::isInstance);
+            // (Plan 3: v3 input now follows TransportState(UDP) onto UDP, so the sentinel is a StreamConfig.)
+            session.viewChanged(16, 8, 1);
+            assertThat(receiveUntil(agent, StreamConfig.class)).noneMatch(FrameAck.class::isInstance);
             assertThat(listener.closedReasons()).isEmpty();
         }
+    }
+
+    @Test
+    void transportLabelShowsFallback() throws Exception {
+        try (FakeAgent agent = new FakeAgent()) {
+            ViewerSession session = openToFake(agent, 3, 32, 16);
+            assertThat(session.transportLabel()).isEmpty(); // nothing announced yet
+
+            agent.wire().send(new TransportState(TransportState.Mode.UDP, 0));
+            assertThat(poll(() -> session.transportLabel().equals("UDP"), WAIT)).isTrue();
+
+            agent.wire().send(new TransportState(TransportState.Mode.TCP, 1, true, true)); // a fall, capped
+            assertThat(poll(() -> !session.transportLabel().equals("UDP"), WAIT)).isTrue();
+            assertThat(session.transportLabel())
+                    .isEqualTo("Problemy z siecią – połączenie przez TCP (obniżona jakość)");
+
+            agent.wire().send(new TransportState(TransportState.Mode.UDP, 2)); // back
+            assertThat(poll(() -> session.transportLabel().equals("UDP"), WAIT)).isTrue();
+
+            agent.wire().send(new TransportState(TransportState.Mode.TCP, 3, true, false)); // a fall, full resolution
+            assertThat(poll(() -> !session.transportLabel().equals("UDP"), WAIT)).isTrue();
+            assertThat(session.transportLabel()).isEqualTo("Problemy z siecią – połączenie przez TCP");
+        }
+    }
+
+    /** The label follows the agent's flags, not the history: TCP without {@code udpFailed} is plain "TCP". */
+    @Test
+    void transportLabelFollowsTheAnnouncedFlags() throws Exception {
+        try (FakeAgent agent = new FakeAgent()) {
+            ViewerSession session = openToFake(agent, 3, 32, 16);
+
+            agent.wire().send(new TransportState(TransportState.Mode.UDP, 0));
+            assertThat(poll(() -> session.transportLabel().equals("UDP"), WAIT)).isTrue();
+            agent.wire().send(new TransportState(TransportState.Mode.TCP, 1)); // no flags, even after UDP
+            assertThat(poll(() -> !session.transportLabel().equals("UDP"), WAIT)).isTrue();
+            assertThat(session.transportLabel()).isEqualTo("TCP");
+        }
+    }
+
+    @Test
+    void transportLabelIsTcpWhenTcpFromTheStart() throws Exception {
+        try (FakeAgent agent = new FakeAgent()) {
+            ViewerSession session = openToFake(agent, 3, 32, 16);
+
+            agent.wire().send(new TransportState(TransportState.Mode.TCP, 0));
+
+            assertThat(poll(() -> !session.transportLabel().isEmpty(), WAIT)).isTrue();
+            assertThat(session.transportLabel()).isEqualTo("TCP");
+        }
+    }
+
+    @Test
+    void v2HasNoTransportLabel() throws Exception {
+        try (FakeAgent agent = new FakeAgent()) {
+            ViewerSession session = openToFake(agent, 2, 32, 16);
+            agent.wire().send(new TransportState(TransportState.Mode.UDP, 0)); // ignored on v2
+            session.viewChanged(16, 8, 1);
+            receiveUntil(agent, StreamConfig.class);
+
+            assertThat(session.transportLabel()).isEmpty();
+        }
+    }
+
+    @Test
+    void v3ClickInScaledViewReachesAgentPixels() throws Exception {
+        restartServer(3, desktop);
+        ViewerSession session = open(3, UI);
+
+        session.input().setViewport(Viewport.fit(32, 16, 64, 32));
+        session.input().pressed(MouseButton.Button.LEFT, 20, 10);
+        session.input().released(MouseButton.Button.LEFT, 20, 10);
+
+        assertThat(poll(() -> desktop.calls().contains("release LEFT"), WAIT)).isTrue();
+        assertThat(desktop.calls()).containsSubsequence("move 10,5", "press LEFT", "release LEFT");
+        assertThat(listener.closedReasons()).isEmpty();
     }
 
     @Test
@@ -467,6 +548,67 @@ class ViewerSessionTest {
             assertThat(agent.wire().receiveUntilClosed(WAIT))
                     .filteredOn(msg -> !(msg instanceof Heartbeat))
                     .containsExactly(new Bye("protocol error"));
+        }
+    }
+
+    @Test
+    void tcpTilesOfOlderEpochDropped() throws Exception {
+        try (FakeAgent agent = new FakeAgent(); SenderUdpAgent udp = new SenderUdpAgent()) {
+            BlockingQueue<Runnable> uiTasks = new LinkedBlockingQueue<>();
+            openToFake(agent, 3, 32, 16, uiTasks::add);
+            agent.wire().send(udp.setup());
+            agent.wire().send(new TransportState(TransportState.Mode.TCP, 0));
+            agent.wire().send(solidFrame(5)); // epoch 0 over TCP; decoded, waiting for the UI
+            assertThat(poll(() -> uiTasks.size() == 1, WAIT)).isTrue();
+            // Meanwhile the UDP picture of epoch 1 arrives: the TCP frame is stale before the UI applies it.
+            UdpImageSender sender = udp.sender();
+            sender.newEpoch(1, 32, 16);
+            sender.submit(1, 6, SenderUdpAgent.solidStream(32, 16, RectPixels.encodeSolid(0xFFFFFF)),
+                    System.nanoTime());
+            assertThat(udp.pumpUntil(() -> uiTasks.size() == 2, WAIT)).isTrue();
+
+            uiTasks.take().run(); // the stale TCP frame: not shown, still acknowledged
+            uiTasks.take().run(); // the UDP batch
+
+            assertThat(receiveUntil(agent, FrameAck.class)).contains(new FrameAck(5));
+            assertThat(udp.pumpUntil(() -> sender.outstandingBytes() == 0, WAIT)).isTrue();
+            assertThat(listener.tiles()).singleElement().satisfies(t -> assertThat(t.patches()).singleElement()
+                    .satisfies(p -> assertThat(p.argb()).containsOnly(0xFFFFFFFF)));
+            assertThat(listener.closedReasons()).isEmpty();
+        }
+    }
+
+    @Test
+    void udpEpochAheadOfTransportStateWins() throws Exception {
+        try (FakeAgent agent = new FakeAgent(); SenderUdpAgent udp = new SenderUdpAgent()) {
+            openToFake(agent, 3, 32, 16);
+            agent.wire().send(udp.setup());
+            agent.wire().send(new TransportState(TransportState.Mode.TCP, 4));
+            UdpImageSender sender = udp.sender();
+            sender.newEpoch(5, 32, 16);
+            // A fragment of epoch 5 before TransportState(UDP, 5): accepted.
+            sender.submit(5, 10, SenderUdpAgent.solidStream(32, 16, RectPixels.encodeSolid(0x00FF00)),
+                    System.nanoTime());
+            assertThat(udp.pumpUntil(() -> sender.outstandingBytes() == 0, WAIT)).isTrue();
+            assertThat(listener.tiles()).hasSize(1);
+
+            agent.wire().send(solidFrame(9)); // a late TileUpdate of epoch 4: dropped, acknowledged
+            assertThat(receiveUntil(agent, FrameAck.class)).contains(new FrameAck(9));
+            agent.wire().send(new TransportState(TransportState.Mode.UDP, 5));
+            assertThat(listener.tiles()).hasSize(1);
+
+            // A fall to TCP epoch 6: TCP tiles are taken again, late UDP rects of epoch 5 are not.
+            agent.wire().send(new TransportState(TransportState.Mode.TCP, 6));
+            agent.wire().send(solidFrame(11));
+            assertThat(receiveUntil(agent, FrameAck.class)).contains(new FrameAck(11));
+            assertThat(listener.tiles()).hasSize(2);
+            assertThat(sender.submit(5, 12, SenderUdpAgent.solidStream(32, 16, RectPixels.encodeSolid(0xFF0000)),
+                    System.nanoTime())).isTrue();
+            assertThat(udp.pumpUntil(() -> sender.outstandingBytes() == 0, WAIT)).isTrue();
+            assertThat(listener.tiles()).hasSize(2);
+            assertThat(listener.tiles().getLast().patches()).singleElement()
+                    .satisfies(p -> assertThat(p.argb()).containsOnly(0xFF000000));
+            assertThat(listener.closedReasons()).isEmpty();
         }
     }
 

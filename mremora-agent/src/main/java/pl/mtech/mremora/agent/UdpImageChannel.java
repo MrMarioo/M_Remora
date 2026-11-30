@@ -40,7 +40,13 @@ import pl.mtech.mremora.protocol.udp.UdpPacket;
  * <p>A throw of the sender while polling or while handling a viewer packet is logged (the first of a streak as an
  * ERROR, the rest at DEBUG) and retried: a poll failure re-arms the timer {@value #RETRY_NANOS} ns later, a packet
  * failure still pumps. {@value #MAX_CONSECUTIVE_FAILURES} consecutive failures of the same kind (a success of that
- * kind resets its count) fail the session like a rejected capture.
+ * kind resets its count) close the channel and run {@code onIoFailure}: in a supervised v3 session that is a fall
+ * back to TCP, not the end of the session. A rejected or ignored capture is a logic error and runs
+ * {@code onFailure} (the session ends).
+ *
+ * <p>The sender's ACK outcomes, newly done rectangles and {@code TILE} losses go to the link
+ * ({@link UdpSessionLink#ackProgress}, {@link UdpSessionLink#rectDone}, {@link UdpSessionLink#tileLost}), which feeds
+ * its transport supervisor.
  */
 final class UdpImageChannel {
 
@@ -69,6 +75,7 @@ final class UdpImageChannel {
     private final UdpImageStats base;
     private final Consumer<UdpImageStats> stats;
     private final Runnable onFailure;
+    private final Runnable onIoFailure;
 
     /** Guards {@link #admits} and the parking of the capture thread; {@link #closed} is written under it. */
     private final Object gate = new Object();
@@ -76,6 +83,8 @@ final class UdpImageChannel {
     /** Submits handed over and not yet applied on the loop; the published gate stays closed while any is queued. */
     private int pendingSubmits;
     private volatile boolean closed;
+    /** Set (before closing) when polling or packet handling failed {@value #MAX_CONSECUTIVE_FAILURES} times. */
+    private volatile boolean failedOnIo;
 
     // Event-loop state.
     private ScheduledFuture<?> pollTimer;
@@ -87,24 +96,53 @@ final class UdpImageChannel {
     private Faults faults = Faults.NONE;
 
     /**
-     * Event loop: attaches itself to {@code link} ({@link UdpSessionLink#attachImage}).
-     *
-     * @param sender    built over {@code link.peer()}
-     * @param base      cumulative statistics before this session
-     * @param stats     gets {@code base} plus this session's counters, on the loop
-     * @param onFailure run once on the loop when a capture could not be handed to the sender (the session must end)
+     * Event loop: like the full constructor, with {@code onIoFailure} = {@code onFailure} (every failure ends the
+     * session, as without a transport supervisor).
      */
     UdpImageChannel(UdpSessionLink link, UdpImageSender sender, UdpImageStats base, Consumer<UdpImageStats> stats,
                     Runnable onFailure) {
+        this(link, sender, base, stats, onFailure, onFailure);
+    }
+
+    /**
+     * Event loop: attaches itself to {@code link} ({@link UdpSessionLink#attachImage}) and reports the sender's
+     * progress to it.
+     *
+     * @param sender      built over {@code link.peer()}
+     * @param base        cumulative statistics before this session
+     * @param stats       gets {@code base} plus this session's counters, on the loop
+     * @param onFailure   run once on the loop when a capture could not be handed to the sender (the session must end)
+     * @param onIoFailure run once on the loop after {@value #MAX_CONSECUTIVE_FAILURES} consecutive failures of
+     *                    polling or of handling viewer packets (the channel is closed by then)
+     */
+    UdpImageChannel(UdpSessionLink link, UdpImageSender sender, UdpImageStats base, Consumer<UdpImageStats> stats,
+                    Runnable onFailure, Runnable onIoFailure) {
         this.link = Objects.requireNonNull(link, "link");
         this.sender = Objects.requireNonNull(sender, "sender");
         this.base = Objects.requireNonNull(base, "base");
         this.stats = Objects.requireNonNull(stats, "stats");
         this.onFailure = Objects.requireNonNull(onFailure, "onFailure");
+        this.onIoFailure = Objects.requireNonNull(onIoFailure, "onIoFailure");
         this.loop = link.eventLoop();
         if (!loop.inEventLoop()) {
             throw new IllegalStateException("create the image channel on the link's event loop");
         }
+        sender.progressListener(new UdpImageSender.ProgressListener() {
+            @Override
+            public void ackProgress(long nowNanos, boolean tileAcked) {
+                link.ackProgress(nowNanos, tileAcked);
+            }
+
+            @Override
+            public void tileLost(long nowNanos) {
+                link.tileLost(nowNanos);
+            }
+
+            @Override
+            public void rectDone(long nowNanos) {
+                link.rectDone(nowNanos);
+            }
+        });
         link.attachImage(this);
     }
 
@@ -184,9 +222,29 @@ final class UdpImageChannel {
         }
     }
 
+    /** Whether the channel closed itself on failing I/O ({@code onIoFailure}). Any thread. */
+    boolean failedOnIo() {
+        return failedOnIo;
+    }
+
+    /** Event loop: the {@code rectId} the sender gives next; a later UDP period of the session starts there. */
+    long nextRectId() {
+        return sender.nextRectId();
+    }
+
     /** Whether {@link #close()} was called. Any thread. */
     boolean isClosed() {
         return closed;
+    }
+
+    /** Event loop: whether {@code TILE} packets are in flight (probes never count); {@code false} once closed. */
+    boolean tilesInFlight() {
+        return !closed && sender.tilesInFlight() > 0;
+    }
+
+    /** Event loop: the sender's black-hole verdict ({@link UdpImageSender#fullSizeBlackhole}); false once closed. */
+    boolean fullSizeBlackhole(long nowNanos, long stallNanos) {
+        return !closed && sender.fullSizeBlackhole(nowNanos, stallNanos);
     }
 
     /** Event loop, tests: submits the sender ignored (must stay 0). */
@@ -280,14 +338,14 @@ final class UdpImageChannel {
     }
 
     /**
-     * Logs failure number {@code count} of a streak (the first as an ERROR, the rest at DEBUG) and fails the session
-     * at {@link #MAX_CONSECUTIVE_FAILURES}.
+     * Logs failure number {@code count} of a streak (the first as an ERROR, the rest at DEBUG) and, at
+     * {@link #MAX_CONSECUTIVE_FAILURES}, closes the channel and runs {@code onIoFailure}.
      *
-     * @return whether the session was failed
+     * @return whether the channel failed
      */
     private boolean failedAgain(int count, String what, RuntimeException e) {
         if (count >= MAX_CONSECUTIVE_FAILURES) {
-            fail(what + " " + count + " times in a row", e);
+            failIo(what + " " + count + " times in a row", e);
             return true;
         }
         LOG.log(count == 1 ? Level.ERROR : Level.DEBUG, what + " (retrying)", e);
@@ -348,6 +406,17 @@ final class UdpImageChannel {
         failed = true;
         close();
         onFailure.run();
+    }
+
+    private void failIo(String what, RuntimeException cause) {
+        if (failed) {
+            return;
+        }
+        LOG.log(Level.ERROR, what + "; closing the UDP picture", cause);
+        failed = true;
+        failedOnIo = true;
+        close();
+        onIoFailure.run();
     }
 
     private void onLoop(Runnable task) {

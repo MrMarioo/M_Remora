@@ -97,8 +97,10 @@ class UdpImageEndToEndTest {
 
     /**
      * On a still screen the agent sends (almost) nothing: at most 2 {@code TILE}s (a last capture racing the start of
-     * the window), and about 3 datagrams a second in all - its NAT keepalive probe and the replies to the viewer's
-     * (one each per {@code PROBE_SLOW} = 1 s), plus slack. The allowance is scaled by the measured window.
+     * the window), and at most 7 datagrams a second in all: its supervisor's probe after every 200 ms without an
+     * ack-eliciting datagram (checked every 50 ms, so 200-250 ms apart: at most 5 a second), the reply to the viewer's
+     * probe (one per {@code PROBE_SLOW} = 1 s) and 1 of slack. At least 3 a second prove the 200 ms probe runs (plan 2
+     * sent 2: a 1 s keepalive and the reply). Both bounds are scaled by the measured window.
      */
     private void assertIdleIsQuiet() throws InterruptedException {
         UdpImageStats before = server.udpImageStats().orElseThrow();
@@ -112,7 +114,8 @@ class UdpImageEndToEndTest {
                 datagrams);
         assertThat(tiles).as("TILE packets on a still screen").isLessThanOrEqualTo(2);
         assertThat(datagrams).as("datagrams in %.2f s on a still screen", seconds)
-                .isLessThanOrEqualTo((long) Math.ceil(3 * seconds));
+                .isGreaterThanOrEqualTo((long) (3 * seconds))
+                .isLessThanOrEqualTo((long) Math.ceil(7 * seconds));
     }
 
     @Test

@@ -15,7 +15,11 @@ public record UdpPacket(Type type, Direction from, int sessionId, long number, b
         /** One fragment of an image rectangle ({@link TileFragment}); needs an ACK. */
         TILE(3),
         /** Acknowledgement ({@link AckFrame}); itself never acknowledged. */
-        ACK(4);
+        ACK(4),
+        /** Numbered input events, viewer to agent ({@code InputBatch}). */
+        INPUT(5),
+        /** Highest applied input number, agent to viewer. */
+        INPUT_ACK(6);
 
         private final int code;
 

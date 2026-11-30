@@ -235,6 +235,41 @@ class ViewerUdpLinkTest {
     }
 
     @Test
+    void inputAckGoesToTheInputAndIntoTheAckRanges() throws Exception {
+        ViewerUdpLink link = open(LinkImpairment.NONE);
+        List<Long> acks = new CopyOnWriteArrayList<>();
+        link.onInputAck(acks::add);
+        agent.receiveUntil(p -> p.type() == Type.PROBE, WAIT).orElseThrow();
+
+        agent.send(Type.INPUT_ACK, ByteBuffer.allocate(8).putLong(42).array()); // number 1
+        agent.send(Type.INPUT_ACK, new byte[7]); // number 2: malformed, not an ack - but authenticated
+
+        assertThat(poll(() -> !acks.isEmpty(), WAIT)).isTrue();
+        assertThat(acks).containsExactly(42L);
+        // INPUT_ACKs need no ACK of their own, but the next ACK covers them: no holes in the agent's ranges.
+        agent.send(Type.TILE, RectFragmenter.split(rect(1, 100)).getFirst().encode()); // number 3
+        UdpPacket ack = agent.receiveUntil(p -> p.type() == Type.ACK, WAIT).orElseThrow();
+        assertThat(ackOf(ack).packets()).containsExactly(new Range(1, 3));
+        assertThat(acks).containsExactly(42L);
+    }
+
+    @Test
+    void sendInputSealsAnInputPacket() throws Exception {
+        ViewerUdpLink link = open(LinkImpairment.NONE);
+        agent.receiveUntil(p -> p.type() == Type.PROBE, WAIT).orElseThrow(); // connected
+
+        byte[] payload = {1, 2, 3};
+        boolean sent = group.next().submit(() -> link.sendInput(payload)).get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+
+        assertThat(sent).isTrue();
+        UdpPacket input = agent.receiveUntil(p -> p.type() == Type.INPUT, WAIT).orElseThrow();
+        assertThat(input.payload()).containsExactly(1, 2, 3);
+        link.close();
+        assertThat(group.next().submit(() -> link.sendInput(payload)).get(WAIT.toMillis(), TimeUnit.MILLISECONDS))
+                .as("closed link").isFalse();
+    }
+
+    @Test
     void closeStopsAcks() throws Exception {
         ViewerUdpLink link = open(LinkImpairment.NONE);
         agent.receiveUntil(p -> p.type() == Type.PROBE, WAIT).orElseThrow();

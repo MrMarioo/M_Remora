@@ -15,6 +15,8 @@ enum MessageType {
     MOUSE_BUTTON(0x21),
     MOUSE_WHEEL(0x22),
     STREAM_CONFIG(0x23),
+    INPUT_EVENTS(0x24),
+    INPUT_ACK(0x25),
     HEARTBEAT(0x30),
     BYE(0x31),
     UDP_SETUP(0x32),

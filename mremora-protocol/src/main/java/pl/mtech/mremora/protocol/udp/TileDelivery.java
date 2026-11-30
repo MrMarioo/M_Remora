@@ -8,6 +8,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -89,14 +90,42 @@ public final class TileDelivery {
     private TileGrid grid;
     private long[] sentSeq = new long[0];
     private BitSet forced = new BitSet();
+    /** Tiles whose current version was lost on the network and no done rectangle has carried since. */
+    private BitSet unhealed = new BitSet();
+    /** Unhealed tiles whose first replacement has left the pacer: their age runs ({@link #lossNanos}). */
+    private BitSet replacementSent = new BitSet();
+    /** Per tile: when its first replacement was first sent (valid while set in {@link #replacementSent}). */
+    private long[] lossNanos = new long[0];
     private long unconfirmedBytes;
-    private long nextRectId = 1;
+    private long nextRectId;
     /** captureSeq → number of its rectangles not ended yet. */
     private final Map<Long, Integer> unresolvedPerCapture = new HashMap<>();
     private boolean anyProgress;
     private long lastProgressNanos;
     /** Highest rectId the viewer reported done (0 = none); "dropped" does not count (see CONFIRM_CAP_NANOS). */
     private long maxEndedByViewer;
+
+    /** Numbers rectangles from 1. */
+    public TileDelivery() {
+        this(1);
+    }
+
+    /**
+     * Numbers rectangles from {@code firstRectId} (a later UDP period of the session continues the numbering).
+     *
+     * @throws IllegalArgumentException if {@code firstRectId < 1}
+     */
+    public TileDelivery(long firstRectId) {
+        if (firstRectId < 1) {
+            throw new IllegalArgumentException("firstRectId must be >= 1: " + firstRectId);
+        }
+        this.nextRectId = firstRectId;
+    }
+
+    /** The {@code rectId} the next {@link #register} gives. */
+    public long nextRectId() {
+        return nextRectId;
+    }
 
     /** Starts {@code epoch} with a new grid: all state of the previous epoch is forgotten and its bytes released. */
     public void newEpoch(int epoch, TileGrid grid) {
@@ -105,6 +134,9 @@ public final class TileDelivery {
         this.sentSeq = new long[grid.count()];
         Arrays.fill(sentSeq, NEVER_SENT);
         this.forced = new BitSet();
+        this.unhealed = new BitSet();
+        this.replacementSent = new BitSet();
+        this.lossNanos = new long[grid.count()];
         rects.clear();
         packetRect.clear();
         unresolvedPerCapture.clear();
@@ -141,11 +173,21 @@ public final class TileDelivery {
         return rectId;
     }
 
-    /** Records that packet {@code number} carries a fragment of {@code rectId}; ignored for an ended rectangle. */
-    public void packetSent(long rectId, long number) {
+    /**
+     * Records that packet {@code number}, sent (sealed) at {@code nowNanos}, carries a fragment of {@code rectId};
+     * ignored for an ended rectangle. The first send of a rectangle carrying an unhealed tile's current version (its
+     * replacement) starts that tile's unhealed age, unless an earlier replacement already did.
+     */
+    public void packetSent(long rectId, long number, long nowNanos) {
         Rect r = rects.get(rectId);
         if (r == null || !r.packets.add(number)) {
             return;
+        }
+        for (int t = r.tiles.nextSetBit(0); t >= 0; t = r.tiles.nextSetBit(t + 1)) {
+            if (unhealed.get(t) && !replacementSent.get(t) && sentSeq[t] == r.captureSeq) {
+                replacementSent.set(t);
+                lossNanos[t] = nowNanos;
+            }
         }
         packetRect.put(number, rectId);
         r.unacked++;
@@ -170,12 +212,44 @@ public final class TileDelivery {
         }
     }
 
-    /** Packet {@code number} was declared lost: its rectangle is lost. Unknown numbers are ignored. */
-    public void packetLost(long number) {
+    /**
+     * Packet {@code number} was declared lost at {@code nowNanos}: its rectangle is lost, and the tiles whose current
+     * version it carried become <i>unhealed</i> until a done rectangle carries their current version
+     * ({@link #oldestUnhealedLossNanos}).
+     */
+    public void packetLost(long number, long nowNanos) {
         Long rectId = packetRect.get(number);
-        if (rectId != null) {
-            fail(rectId);
+        if (rectId == null) {
+            return;
         }
+        Rect r = rects.get(rectId);
+        if (r != null) {
+            for (int t = r.tiles.nextSetBit(0); t >= 0; t = r.tiles.nextSetBit(t + 1)) {
+                if (sentSeq[t] == r.captureSeq) {
+                    unhealed.set(t); // its age starts with the replacement's first send
+                }
+            }
+        }
+        fail(rectId);
+    }
+
+    /**
+     * The oldest unhealed age of the current epoch, as the time it started: the first send of the first replacement
+     * of a tile whose current version was lost on the network ({@link #packetLost}) and that no done rectangle has
+     * carried since. Time a replacement waits in the pacer queue does not count, so heavy loss at a low rate does not
+     * look like a path that cannot carry the tile; a black hole still ages from the first replacement on. A dropped or
+     * timed-out rectangle is no network loss and marks nothing. Empty when no unhealed tile's replacement was sent.
+     */
+    public OptionalLong oldestUnhealedLossNanos() {
+        boolean any = false;
+        long oldest = 0;
+        for (int t = replacementSent.nextSetBit(0); t >= 0; t = replacementSent.nextSetBit(t + 1)) {
+            if (!any || lossNanos[t] - oldest < 0) {
+                oldest = lossNanos[t];
+                any = true;
+            }
+        }
+        return any ? OptionalLong.of(oldest) : OptionalLong.empty();
     }
 
     /**
@@ -187,6 +261,12 @@ public final class TileDelivery {
         Rect r = rects.remove(rectId);
         if (r == null) {
             return false;
+        }
+        for (int t = r.tiles.nextSetBit(0); t >= 0; t = r.tiles.nextSetBit(t + 1)) {
+            if (sentSeq[t] == r.captureSeq) {
+                unhealed.clear(t); // the viewer has the current version: a loss of it is healed
+                replacementSent.clear(t);
+            }
         }
         release(r);
         maxEndedByViewer = Math.max(maxEndedByViewer, rectId);

@@ -109,8 +109,9 @@ final class SessionView {
 
     /**
      * Applies a tile frame (v2) or a UDP batch of changed rectangles (v3) to the stream image; a new buffer is
-     * created when the stream size changes (the agent then sends a full frame). The overlay's "fps" counts these
-     * calls, so on the UDP path it is applied batches of changes per second, not complete frames.
+     * created only when the stream size changes (the agent then sends a full frame; see {@link #keepsImage}). The
+     * overlay's "fps" counts these calls, so on the UDP path it is applied batches of changes per second, not
+     * complete frames.
      */
     void onTiles(DecodedTiles tiles) {
         ensureImage(tiles.streamWidth(), tiles.streamHeight());
@@ -155,10 +156,20 @@ final class SessionView {
     }
 
     private void ensureImage(int w, int h) {
-        if (image == null || (int) image.getWidth() != w || (int) image.getHeight() != h) {
+        boolean has = image != null;
+        if (!keepsImage(has, has ? (int) image.getWidth() : 0, has ? (int) image.getHeight() : 0, w, h)) {
             image = new WritableImage(w, h);
             imageView.setImage(image);
         }
+    }
+
+    /**
+     * Whether the shown image buffer stays for a stream of {@code streamWidth x streamHeight}: only the size decides,
+     * not the epoch, so a new epoch of the same size (e.g. a transport switch) keeps the picture on screen until its
+     * full frame overwrites it, without a black flash; another size gets a new buffer.
+     */
+    static boolean keepsImage(boolean hasImage, int imageWidth, int imageHeight, int streamWidth, int streamHeight) {
+        return hasImage && imageWidth == streamWidth && imageHeight == streamHeight;
     }
 
     /** Relayouts at once; tells the session the new size at once the first time, then 250 ms after the last change. */
@@ -196,7 +207,8 @@ final class SessionView {
                 ViewerApp.toProtocol(e.getButton()).ifPresent(b -> input.pressed(b, e.getX(), e.getY())));
         imagePane.addEventHandler(MouseEvent.MOUSE_RELEASED, e ->
                 ViewerApp.toProtocol(e.getButton()).ifPresent(b -> input.released(b, e.getX(), e.getY())));
-        imagePane.addEventHandler(ScrollEvent.SCROLL, e -> input.scrolled(e.getDeltaY(), e.getMultiplierY()));
+        imagePane.addEventHandler(ScrollEvent.SCROLL,
+                e -> input.scrolled(e.getDeltaY(), e.getMultiplierY(), e.getX(), e.getY()));
     }
 
     /**
@@ -226,7 +238,9 @@ final class SessionView {
             w = screen.width();
             h = screen.height();
         }
-        statsLabel.setText(String.format(Locale.ROOT, "%.0f fps · %.1f Mbit/s · %d×%d",
-                snapshot.fps(), snapshot.megabitsPerSecond(), w, h));
+        String stats = String.format(Locale.ROOT, "%.0f fps · %.1f Mbit/s · %d×%d",
+                snapshot.fps(), snapshot.megabitsPerSecond(), w, h);
+        String transport = session.transportLabel();
+        statsLabel.setText(transport.isEmpty() ? stats : stats + " · " + transport);
     }
 }

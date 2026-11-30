@@ -7,6 +7,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
@@ -21,6 +22,7 @@ import java.lang.System.Logger.Level;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -30,6 +32,8 @@ import pl.mtech.mremora.protocol.DevProtocolVersion;
 import pl.mtech.mremora.protocol.FrameAck;
 import pl.mtech.mremora.protocol.FrameUpdate;
 import pl.mtech.mremora.protocol.Hello;
+import pl.mtech.mremora.protocol.InputAck;
+import pl.mtech.mremora.protocol.InputEvents;
 import pl.mtech.mremora.protocol.Message;
 import pl.mtech.mremora.protocol.MessageCodec;
 import pl.mtech.mremora.protocol.MouseButton;
@@ -41,6 +45,7 @@ import pl.mtech.mremora.protocol.TileUpdate;
 import pl.mtech.mremora.protocol.TransportState;
 import pl.mtech.mremora.protocol.UdpSetup;
 import pl.mtech.mremora.protocol.netty.HeartbeatHandler;
+import pl.mtech.mremora.protocol.netty.ImpairmentSwitch;
 import pl.mtech.mremora.protocol.netty.LinkImpairment;
 import pl.mtech.mremora.protocol.netty.MessagePipeline;
 import pl.mtech.mremora.protocol.udp.CompleteRect;
@@ -51,7 +56,9 @@ import pl.mtech.mremora.protocol.udp.CompleteRect;
  * On protocol v3 the agent also offers a signed UDP channel ({@code UdpSetup}), which the viewer opens and probes
  * ({@link ViewerUdpLink}), and announces the transport of the picture ({@code TransportState}). Rectangles of the
  * picture over UDP go to {@link Listener#onUdpRect}; the caller reports how each ended
- * ({@link #udpRectApplied}, {@link #udpRectDropped}).
+ * ({@link #udpRectApplied}, {@link #udpRectDropped}). Mouse input goes through {@link #input()}: one message per
+ * event on v1/v2 ({@link LegacyInput}), numbered events on v3 ({@link ViewerInput}) over the channel of the latest
+ * {@code TransportState}, acknowledged by the agent ({@code InputAck} over TCP, {@code INPUT_ACK} over UDP).
  *
  * <p>Each connection runs on its own single-threaded Netty event loop, which is shut down when the connection ends.
  */
@@ -134,6 +141,7 @@ public final class AgentConnection implements AutoCloseable {
     private final Handler handler;
     private final ScreenInfo screenInfo;
     private final int protocolVersion;
+    private final InputSink input;
 
     private AgentConnection(Channel channel, EventLoopGroup group, Handler handler, ScreenInfo screenInfo,
                             int protocolVersion) {
@@ -142,6 +150,7 @@ public final class AgentConnection implements AutoCloseable {
         this.handler = handler;
         this.screenInfo = screenInfo;
         this.protocolVersion = protocolVersion;
+        this.input = handler.input != null ? handler.input : new LegacyInput(this::sendInput);
     }
 
     /**
@@ -173,6 +182,16 @@ public final class AgentConnection implements AutoCloseable {
     /** Like {@link #connect(String, int, String, int, Listener)}, impairing the v3 UDP channel (tests). */
     static CompletableFuture<AgentConnection> connect(String host, int port, String pairingCode, int protocolVersion,
                                                       Listener listener, LinkImpairment udpImpairment) {
+        return connect(host, port, pairingCode, protocolVersion, listener, udpImpairment, null);
+    }
+
+    /**
+     * Like {@link #connect(String, int, String, int, Listener, LinkImpairment)}; a non-null {@code udpSwitch}
+     * lets a test block and restore the v3 UDP channel at runtime (tests).
+     */
+    static CompletableFuture<AgentConnection> connect(String host, int port, String pairingCode, int protocolVersion,
+                                                      Listener listener, LinkImpairment udpImpairment,
+                                                      ImpairmentSwitch udpSwitch) {
         if (protocolVersion < 1 || protocolVersion > HIGHEST_PROTOCOL_VERSION) {
             throw new IllegalArgumentException(
                     "protocolVersion must be 1.." + HIGHEST_PROTOCOL_VERSION + ", was " + protocolVersion);
@@ -184,7 +203,7 @@ public final class AgentConnection implements AutoCloseable {
         String code = pairingCode.replaceAll("\\s", "");
         CompletableFuture<AgentConnection> result = new CompletableFuture<>();
         EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
-        Handler handler = new Handler(code, protocolVersion, listener, result, group, udpImpairment);
+        Handler handler = new Handler(code, protocolVersion, listener, result, group, udpImpairment, udpSwitch);
         try {
             ChannelFuture connected = new Bootstrap()
                     .group(group)
@@ -239,7 +258,16 @@ public final class AgentConnection implements AutoCloseable {
     }
 
     /**
-     * Sends mouse input to the agent; ignored once the connection is closed.
+     * Mouse input for the agent, in agent screen pixels: {@link LegacyInput} on v1/v2, {@link ViewerInput} on v3.
+     * Any single thread (the UI's); never blocks; ignored once the connection is closed.
+     */
+    InputSink input() {
+        return input;
+    }
+
+    /**
+     * Sends a legacy mouse message to the agent (v1/v2; a v3 agent takes it as a protocol error, use
+     * {@link #input()}); ignored once the connection is closed.
      *
      * @param input a {@link MouseMove}, {@link MouseButton} or {@link MouseWheel}
      * @throws IllegalArgumentException for any other message
@@ -329,6 +357,8 @@ public final class AgentConnection implements AutoCloseable {
         private final CompletableFuture<AgentConnection> result;
         private final EventLoopGroup group;
         private final LinkImpairment udpImpairment;
+        /** {@code null} unless a test wants runtime switches. */
+        private final ImpairmentSwitch udpSwitch;
 
         private ScheduledFuture<?> handshakeTimeout;
         private boolean helloReceived;
@@ -343,15 +373,18 @@ public final class AgentConnection implements AutoCloseable {
         /** Written on the event loop only; read by the accessors on any thread. */
         private volatile ViewerUdpLink udpLink;
         private volatile TransportState transportState;
+        /** v3 input; created on the event loop at the end of the handshake, before the connection is published. */
+        private ViewerInput input;
 
         Handler(String code, int proposedVersion, Listener listener, CompletableFuture<AgentConnection> result,
-                EventLoopGroup group, LinkImpairment udpImpairment) {
+                EventLoopGroup group, LinkImpairment udpImpairment, ImpairmentSwitch udpSwitch) {
             this.code = code;
             this.proposedVersion = proposedVersion;
             this.listener = listener;
             this.result = result;
             this.group = group;
             this.udpImpairment = udpImpairment;
+            this.udpSwitch = udpSwitch;
         }
 
         @Override
@@ -385,6 +418,9 @@ public final class AgentConnection implements AutoCloseable {
                 }
                 case ScreenInfo info when helloReceived -> {
                     handshakeTimeout.cancel(false);
+                    if (version >= 3) {
+                        input = newInput(ctx.channel());
+                    }
                     AgentConnection connection = new AgentConnection(ctx.channel(), group, this, info, version);
                     established = true;
                     if (!result.complete(connection)) { // the caller gave up waiting (e.g. cancelled)
@@ -416,8 +452,14 @@ public final class AgentConnection implements AutoCloseable {
                     }
                 }
                 case UdpSetup setup when version >= 3 -> openUdp(ctx, setup);
+                case InputAck ack when version >= 3 -> input.onAck(ack.highestApplied()); // ignored once closed
                 case TransportState state when version >= 3 -> {
                     transportState = state;
+                    ViewerUdpLink link = udpLink;
+                    if (link != null) {
+                        link.transportMode(state.mode()); // probe cadence and size (full in TCP: the return test)
+                    }
+                    input.onTransportState(state.mode());
                     try {
                         listener.onTransportState(state);
                     } catch (RuntimeException e) {
@@ -445,12 +487,54 @@ public final class AgentConnection implements AutoCloseable {
             InetSocketAddress tcpPeer = (InetSocketAddress) ctx.channel().remoteAddress();
             InetSocketAddress agentUdp = new InetSocketAddress(tcpPeer.getAddress(), setup.udpPort());
             try {
-                // A persistently failing UDP receiver would freeze the picture: end the session (same event loop).
-                udpLink = ViewerUdpLink.open(ctx.channel().eventLoop(), agentUdp, setup, udpImpairment,
-                        this::udpRect, () -> sayByeAndClose(ctx.channel(), PROTOCOL_ERROR));
+                // A persistently failing UDP receiver closes the link: the session goes on over TCP (the agent falls
+                // back once its UDP picture is no longer acknowledged; input already takes TCP when UDP refuses).
+                udpLink = ViewerUdpLink.open(ctx.channel().eventLoop(), agentUdp, setup, udpImpairment, udpSwitch,
+                        this::udpRect, () -> LOG.log(Level.WARNING, "UDP failed; continuing over TCP"));
+                udpLink.onInputAck(input::onAck); // same event loop: no packet can be handled before this
             } catch (RuntimeException e) {
                 LOG.log(Level.WARNING, "Cannot open the UDP channel, continuing over TCP", e);
             }
+        }
+
+        /** Event loop: the v3 input of this connection, on its event loop and its channels. */
+        private ViewerInput newInput(Channel ch) {
+            EventLoop loop = ch.eventLoop();
+            ViewerInput.Loop inputLoop = new ViewerInput.Loop() {
+                @Override
+                public void execute(Runnable task) {
+                    loop.execute(task);
+                }
+
+                @Override
+                public Runnable schedule(Runnable task, long delayNanos) {
+                    ScheduledFuture<?> timer = loop.schedule(task, delayNanos, TimeUnit.NANOSECONDS);
+                    return () -> timer.cancel(false);
+                }
+            };
+            return new ViewerInput(inputLoop, System::nanoTime, new ViewerInput.Output() {
+                @Override
+                public void tcp(InputEvents batch) {
+                    ch.writeAndFlush(batch);
+                }
+
+                @Override
+                public boolean udp(byte[] payload) {
+                    ViewerUdpLink link = udpLink;
+                    return link != null && link.sendInput(payload);
+                }
+
+                @Override
+                public OptionalLong udpRttNanos() {
+                    ViewerUdpLink link = udpLink;
+                    return link == null ? OptionalLong.empty() : link.lastRttNanos();
+                }
+
+                @Override
+                public void overflow(String reason) {
+                    sayByeAndClose(ch, reason);
+                }
+            });
         }
 
         /**
@@ -487,6 +571,9 @@ public final class AgentConnection implements AutoCloseable {
             ViewerUdpLink link = udpLink;
             if (link != null) {
                 link.close(); // on the event loop: does not wait
+            }
+            if (input != null) {
+                input.close(); // a stray InputAck/INPUT_ACK after this is ignored
             }
             result.completeExceptionally(new IOException("Connection closed by the agent during the handshake"));
             if (established && !closedReported) {

@@ -31,6 +31,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import pl.mtech.mremora.protocol.TransportState.Mode;
+import pl.mtech.mremora.protocol.netty.ImpairmentSwitch;
 import pl.mtech.mremora.protocol.netty.LinkImpairment;
 import pl.mtech.mremora.protocol.udp.ProbePayload;
 import pl.mtech.mremora.protocol.udp.UdpPacket;
@@ -307,6 +308,26 @@ class UdpEndpointTest {
     }
 
     @Test
+    void supervisedLinkKeepsNoKeepaliveTimer() throws Exception {
+        Session s = attachAndStart(SESSION, clock::nanoTime);
+        clock.advance(UdpStartup.TIMEOUT);
+        assertThat(s.decided.get(WAIT.toMillis(), TimeUnit.MILLISECONDS)).isEqualTo(Mode.TCP);
+        onLoop(() -> {
+            s.link.supervise(new TransportSupervisor(TransportSupervisor.State.TCP_START, SupervisorTimings.DEFAULT,
+                    System.nanoTime()), () -> false, sw -> { });
+            return null;
+        });
+        Viewer v = viewer(s.key);
+
+        v.send(probe(SESSION, 1, 1)); // the viewer shows up only after the decision
+        v.receiveUntil(p -> p.type() == Type.PROBE); // probed at once
+
+        // The supervisor's tick paces the probes; no 1 s keepalive timer beside it.
+        assertThat(onLoop(s.link::probing)).isFalse();
+        assertThat(onLoop(s.link::timersActive)).isTrue();
+    }
+
+    @Test
     void closeCancelsTimers() throws Exception {
         Session s = attachAndStart(SESSION, clock::nanoTime);
         Viewer v = viewer(s.key);
@@ -373,6 +394,31 @@ class UdpEndpointTest {
             assertThat(v.collect(QUIET)).isEmpty();
         } finally {
             blocked.close();
+        }
+    }
+
+    @Test
+    void endpointWithSwitchDropsWhileBlocked() throws Exception {
+        ImpairmentSwitch sw = new ImpairmentSwitch();
+        UdpEndpoint switched = UdpEndpoint.bind(group, 0, LinkImpairment.NONE, sw).orElseThrow();
+        try {
+            byte[] key = key();
+            UdpSessionLink link = new UdpSessionLink(switched, SESSION, key,
+                    clock::nanoTime, UdpStartup.TIMEOUT, m -> {});
+            switched.eventLoop().submit(() -> {
+                switched.attach(link);
+                link.start();
+            }).get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
+            Viewer v = viewer(key, switched.port());
+            sw.blockInbound(true);
+            v.send(probe(SESSION, 1, 1));
+            assertThat(v.collect(QUIET)).isEmpty();
+            assertThat(switched.impairmentDrops()).isGreaterThan(0);
+            sw.blockInbound(false);
+            v.send(probe(SESSION, 2, 2));
+            assertThat(v.collect(WAIT)).isNotEmpty();
+        } finally {
+            switched.close();
         }
     }
 

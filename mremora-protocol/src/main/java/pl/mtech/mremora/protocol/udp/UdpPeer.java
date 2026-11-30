@@ -24,6 +24,8 @@ public final class UdpPeer {
     public static final Duration PROBE_SLOW = Duration.ofSeconds(1);
     /** Payload length of a {@code PROBE}. */
     public static final int PROBE_LENGTH = 8;
+    /** Payload length of a full-size {@code PROBE} (a 1200-byte datagram): the return test of a TCP period. */
+    public static final int FULL_PROBE_LENGTH = UdpPacketCodec.MAX_PAYLOAD;
     /** Payload length of a {@code PROBE_REPLY}: just the echoed {@code sentNanos}. */
     public static final int REPLY_LENGTH = 8;
 
@@ -85,12 +87,23 @@ public final class UdpPeer {
 
     /** A new {@code PROBE} stamped with {@code nowNanos} ({@link System#nanoTime()}); remembered for {@link #rttOf}. */
     public byte[] probe(long nowNanos) {
+        return probe(nowNanos, PROBE_LENGTH);
+    }
+
+    /**
+     * Like {@link #probe(long)} with a payload of {@code payloadLength} bytes (zero padding after {@code sentNanos});
+     * e.g. {@link #FULL_PROBE_LENGTH}. The reply stays {@link #REPLY_LENGTH} bytes.
+     *
+     * @throws IllegalArgumentException if {@code payloadLength} is outside {@code [8, MAX_PAYLOAD]}
+     */
+    public byte[] probe(long nowNanos, int payloadLength) {
+        byte[] payload = ProbePayload.encode(nowNanos, payloadLength);
         if (!probed) {
             firstProbeNanos = nowNanos;
             probed = true;
         }
         lastProbeNanos = nowNanos;
-        return seal(Type.PROBE, ProbePayload.encode(nowNanos, PROBE_LENGTH));
+        return seal(Type.PROBE, payload);
     }
 
     /** The {@code PROBE_REPLY} to an opened {@code PROBE}; empty for any other packet or a too short payload. */

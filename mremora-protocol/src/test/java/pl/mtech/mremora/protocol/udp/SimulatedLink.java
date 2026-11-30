@@ -7,6 +7,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.OptionalLong;
 import java.util.Map;
 import java.util.Optional;
 import java.util.PriorityQueue;
@@ -49,6 +50,8 @@ final class SimulatedLink {
         long jitterNanos;
         /** Agent → viewer bandwidth in bits per second, 0 = unlimited. */
         long bandwidthBps;
+        /** Router queue in front of the bandwidth limit; overflow is lost. */
+        int routerQueueBytes = ROUTER_QUEUE;
         /** Loss of viewer → agent datagrams only (ACKs), on top of {@link #loss}. */
         double ackLoss;
         /** Serial apply time per rectangle on the viewer, 0 = immediate. */
@@ -86,6 +89,11 @@ final class SimulatedLink {
         long timerGranularityNanos;
         /** With {@link #timerGranularityNanos}: every agent pump waits for the next timer boundary. */
         boolean roundEveryPump;
+        /**
+         * Forced (re-sent) tiles go out as single-tile rects, like the agent's encoder since fix round 2 of Task 10;
+         * {@code false}: merged with the changed tiles up to {@link #maxMergeTiles} (the earlier behaviour).
+         */
+        boolean forcedSingle;
 
         Config with(Consumer<Config> c) {
             c.accept(this);
@@ -121,6 +129,12 @@ final class SimulatedLink {
         long lastAgentSendAt = -1;
         /** Longest time from a capture's submit to the send of one of its fragments. */
         long maxQueueLatencyNanos;
+        /** Oldest age of the sender's unhealed loss seen at any tick ({@code oldestUnhealedLossNanos}). */
+        long maxUnhealedAgeNanos;
+        /** Times the sender's full-size black-hole verdict turned on (stall 1.5 s), sampled every tick. */
+        int blackholeTrips;
+        /** Longest time since the last done rect at a tick while a TILE loss was pending (the stall rule's input). */
+        long maxDoneGapWithLossNanos;
         /** {@code [time relative, agent bytes sent so far]} sampled every tick. */
         final List<long[]> sentSamples = new ArrayList<>();
         /** {@code [time relative, pacer rate]} sampled every tick. */
@@ -194,7 +208,7 @@ final class SimulatedLink {
                     linkFreeAt = now;
                 }
                 double queued = backlog * (bandwidthBps / 8d) / SECOND;
-                if (queued + datagram.length > ROUTER_QUEUE) {
+                if (queued + datagram.length > config.routerQueueBytes) {
                     stats.overflowDrops++;
                     return;
                 }
@@ -234,6 +248,13 @@ final class SimulatedLink {
     private TileGrid grid;
     private long[] screen;
     private final BitSet dirty = new BitSet();
+    /** The agent's production stall, for the sender's black-hole verdict. */
+    static final long STALL = 1_500 * MS;
+    private boolean blackholeBefore;
+    private boolean lossPending;
+    private long lastDoneAt;
+    /** Forced tiles waiting to be re-sent as single-tile rects ({@link Config#forcedSingle}). */
+    private final BitSet resend = new BitSet();
     private long version;
     private long captureSeq;
     private long finalCaptureSeq = -1;
@@ -264,7 +285,23 @@ final class SimulatedLink {
         agentPeer = new UdpPeer(Direction.AGENT, SESSION, key);
         viewerPeer = new UdpPeer(Direction.VIEWER, SESSION, key);
         tap = new UdpPacketCodec(key);
-        sender = new UdpImageSender(agentPeer, now);
+        sender = new UdpImageSender(agentPeer, 1, now, STALL);
+        lastDoneAt = now;
+        sender.progressListener(new UdpImageSender.ProgressListener() {
+            @Override
+            public void ackProgress(long nowNanos, boolean tileAcked) { }
+
+            @Override
+            public void tileLost(long nowNanos) {
+                lossPending = true;
+            }
+
+            @Override
+            public void rectDone(long nowNanos) {
+                lastDoneAt = nowNanos;
+                lossPending = false;
+            }
+        });
         receiver = new UdpImageReceiver(viewerPeer);
         toViewer = new Path(false, config.rttNanos / 2, config.loss, config.duplicates, config.jitterNanos,
                 config.bandwidthBps, config.seed * 31 + 1);
@@ -382,11 +419,23 @@ final class SimulatedLink {
             TileDelivery.Forced forced = sender.takeForced();
             if (forced.epoch() == epoch) {
                 stats.forcedTilesTaken += forced.tiles().cardinality();
-                dirty.or(forced.tiles());
+                (config.forcedSingle ? resend : dirty).or(forced.tiles());
             }
-            if (!dirty.isEmpty()) {
+            if (!dirty.isEmpty() || !resend.isEmpty()) {
                 capture();
             }
+        }
+        boolean blackhole = sender.fullSizeBlackhole(now, STALL);
+        if (blackhole && !blackholeBefore) {
+            stats.blackholeTrips++;
+        }
+        blackholeBefore = blackhole;
+        if (lossPending) {
+            stats.maxDoneGapWithLossNanos = Math.max(stats.maxDoneGapWithLossNanos, now - lastDoneAt);
+        }
+        OptionalLong unhealed = sender.oldestUnhealedLossNanos();
+        if (unhealed.isPresent()) {
+            stats.maxUnhealedAgeNanos = Math.max(stats.maxUnhealedAgeNanos, now - unhealed.getAsLong());
         }
         stats.sentSamples.add(new long[] {t, stats.agentSentBytes});
         stats.rateSamples.add(new long[] {t, sender.rateBitsPerSecond()});
@@ -405,6 +454,11 @@ final class SimulatedLink {
             finalChangePending = false;
         }
         List<OutgoingRect> rects = new ArrayList<>();
+        dirty.andNot(resend); // changed and forced: re-sent alone
+        for (int t = resend.nextSetBit(0); t >= 0; t = resend.nextSetBit(t + 1)) {
+            rects.add(rect(t / grid.cols(), t % grid.cols(), 1));
+        }
+        resend.clear();
         for (int row = 0; row < grid.rows(); row++) {
             int col = 0;
             while (col < grid.cols()) {

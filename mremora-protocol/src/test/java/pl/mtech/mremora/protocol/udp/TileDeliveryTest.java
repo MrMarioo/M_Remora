@@ -36,13 +36,13 @@ class TileDeliveryTest {
         // t=0: capture #10, tile F changed -> R1 in packets 200..203
         long r1 = d.register(0, 10, tiles(f), 4000);
         for (long n = 200; n <= 203; n++) {
-            d.packetSent(r1, n);
+            d.packetSent(r1, n, 0);
         }
         // t=33: nothing forced yet (F in flight)
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
         // t=50: ACK 200, 201, 203 -> 202 lost
         d.packetsAcked(List.of(200L, 201L, 203L), 50 * MS);
-        d.packetLost(202);
+        d.packetLost(202, 0);
         Forced forced = d.takeForced();
         assertThat(forced.epoch()).isZero();
         assertThat(forced.tiles()).isEqualTo(tiles(f));
@@ -50,7 +50,7 @@ class TileDeliveryTest {
         // t=66: capture #12 resends current F as R2
         long r2 = d.register(0, 12, tiles(f), 3000);
         assertThat(r2).isNotEqualTo(r1);
-        d.packetSent(r2, 211);
+        d.packetSent(r2, 211, 0);
         d.packetsAcked(List.of(211L), 116 * MS);
         d.done(r2);
         assertThat(d.unconfirmedBytes()).isZero();
@@ -65,10 +65,10 @@ class TileDeliveryTest {
     @Test
     void lossOfOlderVersionIgnored() {
         long r1 = d.register(0, 10, tiles(3), 100);
-        d.packetSent(r1, 1);
+        d.packetSent(r1, 1, 0);
         long r2 = d.register(0, 11, tiles(3), 100);
-        d.packetSent(r2, 2);
-        d.packetLost(1);
+        d.packetSent(r2, 2, 0);
+        d.packetLost(1, 0);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
         assertThat(d.unconfirmedBytes()).isEqualTo(100);
     }
@@ -76,17 +76,17 @@ class TileDeliveryTest {
     @Test
     void lossForcesOnlyTilesStillAtItsVersion() {
         long r1 = d.register(0, 10, tiles(1, 2), 100);
-        d.packetSent(r1, 1);
+        d.packetSent(r1, 1, 0);
         long r2 = d.register(0, 11, tiles(1), 100);
-        d.packetSent(r2, 2);
-        d.packetLost(1);
+        d.packetSent(r2, 2, 0);
+        d.packetLost(1, 0);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles(2));
     }
 
     @Test
     void droppedForcesTiles() {
         long r = d.register(0, 10, tiles(0, 7), 500);
-        d.packetSent(r, 1);
+        d.packetSent(r, 1, 0);
         d.packetsAcked(List.of(1L), 10 * MS);
         d.dropped(r);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles(0, 7));
@@ -100,8 +100,8 @@ class TileDeliveryTest {
     @Test
     void confirmTimeoutNotPto() {
         long r = d.register(0, 10, tiles(4), 100);
-        d.packetSent(r, 1);
-        d.packetSent(r, 2);
+        d.packetSent(r, 1, 0);
+        d.packetSent(r, 2, 0);
         d.packetsAcked(List.of(1L, 2L), 100 * MS);
         d.checkConfirmTimeout(100 * MS + 1_900 * MS);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
@@ -115,8 +115,8 @@ class TileDeliveryTest {
     void confirmTimeoutCountsFromLastViewerProgress() {
         long slow = d.register(0, 10, tiles(4), 100);
         long other = d.register(0, 11, tiles(5), 100);
-        d.packetSent(slow, 1);
-        d.packetSent(other, 2);
+        d.packetSent(slow, 1, 0);
+        d.packetSent(other, 2, 0);
         d.packetsAcked(List.of(1L, 2L), 0);
         // the viewer keeps finishing other rects: the waiting one is not forced although acked 3 s ago
         assertThat(d.done(other)).isTrue();
@@ -133,13 +133,13 @@ class TileDeliveryTest {
     @Test
     void overtakenRectIsCappedDespiteProgress() {
         long stuck = d.register(0, 10, tiles(4), 100); // its dropped report never arrives
-        d.packetSent(stuck, 1);
+        d.packetSent(stuck, 1, 0);
         d.packetsAcked(List.of(1L), 0);
         long seq = 11;
         long number = 2;
         for (long t = 300; t < 11_000; t += 300) { // newer rects keep completing every 300 ms
             long newer = d.register(0, seq++, tiles(5), 100);
-            d.packetSent(newer, number);
+            d.packetSent(newer, number, 0);
             d.packetsAcked(List.of(number++), t * MS);
             d.done(newer);
             d.viewerProgress(t * MS);
@@ -156,8 +156,8 @@ class TileDeliveryTest {
     void newerDroppedRectDoesNotOvertakeTheApplyBacklog() {
         long queued = d.register(0, 10, tiles(4), 100); // assembled, waiting in a slow apply backlog
         long expired = d.register(0, 11, tiles(5), 100); // newer, dropped at receive time (assembly expiry)
-        d.packetSent(queued, 1);
-        d.packetSent(expired, 2);
+        d.packetSent(queued, 1, 0);
+        d.packetSent(expired, 2, 0);
         d.packetsAcked(List.of(1L, 2L), 0);
         assertThat(d.dropped(expired)).isTrue();
         d.viewerProgress(0);
@@ -171,7 +171,7 @@ class TileDeliveryTest {
         assertThat(d.takeForced().tiles()).isEqualTo(tiles(5)); // only the dropped rect's tile
         // once a newer rect is reported done, the cap applies again
         long newer = d.register(0, seq, tiles(6), 100);
-        d.packetSent(newer, number);
+        d.packetSent(newer, number, 0);
         d.packetsAcked(List.of(number), 12_000 * MS);
         assertThat(d.done(newer)).isTrue();
         d.viewerProgress(12_000 * MS);
@@ -193,7 +193,7 @@ class TileDeliveryTest {
         long[] ids = new long[n];
         for (int i = 0; i < n; i++) {
             ids[i] = d.register(0, 10 + i, tiles(i % 8), 100);
-            d.packetSent(ids[i], i + 1);
+            d.packetSent(ids[i], i + 1, 0);
         }
         List<Long> all = new java.util.ArrayList<>();
         for (long i = 1; i <= n; i++) {
@@ -213,7 +213,7 @@ class TileDeliveryTest {
     void progressBeforeTheAckDoesNotShortenTheTimeout() {
         d.viewerProgress(0);
         long r = d.register(0, 10, tiles(4), 100);
-        d.packetSent(r, 1);
+        d.packetSent(r, 1, 0);
         d.packetsAcked(List.of(1L), 1_000 * MS);
         d.checkConfirmTimeout(2_999 * MS);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
@@ -232,8 +232,8 @@ class TileDeliveryTest {
         assertThat(d.unresolvedCaptures()).isEqualTo(2);
         assertThat(d.dropped(a2)).isTrue();
         assertThat(d.unresolvedCaptures()).isEqualTo(1);
-        d.packetSent(b, 7);
-        d.packetLost(7);
+        d.packetSent(b, 7, 0);
+        d.packetLost(7, 0);
         assertThat(d.unresolvedCaptures()).isZero();
         d.register(0, 12, tiles(1), 100);
         d.newEpoch(1, grid);
@@ -243,8 +243,8 @@ class TileDeliveryTest {
     @Test
     void confirmTimeoutWaitsForAllPackets() {
         long r = d.register(0, 10, tiles(4), 100);
-        d.packetSent(r, 1);
-        d.packetSent(r, 2);
+        d.packetSent(r, 1, 0);
+        d.packetSent(r, 2, 0);
         d.packetsAcked(List.of(1L), 0);
         d.checkConfirmTimeout(5_000 * MS);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
@@ -253,9 +253,9 @@ class TileDeliveryTest {
     @Test
     void confirmTimeoutRestartsWhenAnotherPacketIsSent() {
         long r = d.register(0, 10, tiles(4), 100);
-        d.packetSent(r, 1);
+        d.packetSent(r, 1, 0);
         d.packetsAcked(List.of(1L), 0);
-        d.packetSent(r, 2); // sealed later by the pacer
+        d.packetSent(r, 2, 0); // sealed later by the pacer
         d.checkConfirmTimeout(3_000 * MS);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
         d.packetsAcked(List.of(2L), 3_000 * MS);
@@ -269,7 +269,7 @@ class TileDeliveryTest {
     void confirmTimeoutOverflowSafe() {
         long start = Long.MAX_VALUE - 500 * MS;
         long r = d.register(0, 10, tiles(4), 100);
-        d.packetSent(r, 1);
+        d.packetSent(r, 1, 0);
         d.packetsAcked(List.of(1L), start);
         d.checkConfirmTimeout(start + 1_900 * MS); // wraps negative
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
@@ -282,9 +282,9 @@ class TileDeliveryTest {
         long r1 = d.register(0, 10, tiles(1), 100);
         long r2 = d.register(0, 10, tiles(2), 100);
         long r3 = d.register(0, 10, tiles(3), 100);
-        d.packetSent(r1, 1);
-        d.packetSent(r2, 2);
-        d.packetSent(r3, 3);
+        d.packetSent(r1, 1, 0);
+        d.packetSent(r2, 2, 0);
+        d.packetSent(r3, 3, 0);
         d.packetsAcked(List.of(1L, 2L, 3L), 0);
         d.done(r2);
         d.checkConfirmTimeout(2_000 * MS);
@@ -295,14 +295,14 @@ class TileDeliveryTest {
     @Test
     void newEpochForgetsOld() {
         long r = d.register(0, 10, tiles(1), 1000);
-        d.packetSent(r, 1);
-        d.packetSent(r, 2);
+        d.packetSent(r, 1, 0);
+        d.packetSent(r, 2, 0);
         assertThat(d.unconfirmedBytes()).isEqualTo(1000);
         TileGrid bigger = new TileGrid(640, 480);
         d.newEpoch(1, bigger);
         assertThat(d.epoch()).isEqualTo(1);
         assertThat(d.unconfirmedBytes()).isZero();
-        d.packetLost(1);
+        d.packetLost(1, 0);
         d.done(r);
         d.dropped(r);
         d.packetsAcked(List.of(2L), 0);
@@ -318,8 +318,8 @@ class TileDeliveryTest {
     @Test
     void newEpochDropsPendingForced() {
         long r = d.register(0, 10, tiles(1), 100);
-        d.packetSent(r, 1);
-        d.packetLost(1);
+        d.packetSent(r, 1, 0);
+        d.packetLost(1, 0);
         d.newEpoch(1, grid);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
     }
@@ -340,34 +340,34 @@ class TileDeliveryTest {
     void bytesReleasedOnDoneAndLoss() {
         long r1 = d.register(0, 10, tiles(1), 300);
         long r2 = d.register(0, 10, tiles(2), 200);
-        d.packetSent(r1, 1);
-        d.packetSent(r2, 2);
+        d.packetSent(r1, 1, 0);
+        d.packetSent(r2, 2, 0);
         assertThat(d.unconfirmedBytes()).isEqualTo(500);
         d.done(r1);
         assertThat(d.unconfirmedBytes()).isEqualTo(200);
         d.done(r1);
         assertThat(d.unconfirmedBytes()).isEqualTo(200);
-        d.packetLost(2);
+        d.packetLost(2, 0);
         assertThat(d.unconfirmedBytes()).isZero();
         d.done(r2);
-        d.packetLost(2);
+        d.packetLost(2, 0);
         assertThat(d.unconfirmedBytes()).isZero();
     }
 
     @Test
     void doneForgetsPacketNumbers() {
         long r = d.register(0, 10, tiles(1), 100);
-        d.packetSent(r, 1);
+        d.packetSent(r, 1, 0);
         d.done(r);
-        d.packetLost(1);
+        d.packetLost(1, 0);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
     }
 
     @Test
     void registerClearsForcedOfItsTiles() {
         long r1 = d.register(0, 10, tiles(1, 2), 100);
-        d.packetSent(r1, 1);
-        d.packetLost(1);
+        d.packetSent(r1, 1, 0);
+        d.packetLost(1, 0);
         d.register(0, 12, tiles(1), 100);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles(2));
     }
@@ -377,19 +377,69 @@ class TileDeliveryTest {
         BitSet t = tiles(1);
         long r = d.register(0, 10, t, 100);
         t.set(2);
-        d.packetSent(r, 1);
-        d.packetLost(1);
+        d.packetSent(r, 1, 0);
+        d.packetLost(1, 0);
         assertThat(d.takeForced().tiles()).isEqualTo(tiles(1));
     }
 
     @Test
     void takeForcedClears() {
         long r = d.register(0, 10, tiles(6), 100);
-        d.packetSent(r, 1);
-        d.packetLost(1);
+        d.packetSent(r, 1, 0);
+        d.packetLost(1, 0);
         Forced first = d.takeForced();
         assertThat(first.tiles()).isEqualTo(tiles(6));
         assertThat(d.takeForced().tiles()).isEqualTo(tiles());
         assertThat(first.tiles()).isEqualTo(tiles(6)); // returned set not reused
+    }
+
+    @Test
+    void lostVersionHealedByANewerVersionThatIsDone() {
+        long r1 = d.register(0, 10, tiles(3), 100);
+        d.packetSent(r1, 1, 0);
+        d.packetLost(1, 7 * MS);
+        assertThat(d.oldestUnhealedLossNanos()).as("no replacement sent yet").isEmpty();
+        long r2 = d.register(0, 11, tiles(3), 100); // the tile changed again: a newer version, not the re-send
+        d.packetSent(r2, 2, 9 * MS);
+        assertThat(d.oldestUnhealedLossNanos()).as("from the replacement's first send").hasValue(9 * MS);
+
+        d.done(r2);
+
+        assertThat(d.oldestUnhealedLossNanos()).isEmpty();
+    }
+
+    @Test
+    void lostVersionStaysUnhealedWhenTheNewerVersionIsDropped() {
+        long r1 = d.register(0, 10, tiles(3), 100);
+        d.packetSent(r1, 1, 0);
+        d.packetLost(1, 7 * MS);
+        long r2 = d.register(0, 11, tiles(3), 100);
+        d.packetSent(r2, 2, 9 * MS);
+
+        d.dropped(r2); // the viewer discarded it: no network loss, but nothing healed either
+
+        assertThat(d.oldestUnhealedLossNanos()).hasValue(9 * MS);
+        d.done(r1); // a late report of the lost older version heals nothing
+        assertThat(d.oldestUnhealedLossNanos()).hasValue(9 * MS);
+    }
+
+    /**
+     * Fix round 2 of Task 10: the age counts from the first send of the first replacement, so time it waits in the
+     * pacer queue is not counted; later replacements (also lost) do not restart it.
+     */
+    @Test
+    void unhealedAgeStartsAtTheFirstReplacementsFirstSend() {
+        long r1 = d.register(0, 10, tiles(2), 3000);
+        d.packetSent(r1, 1, 0);
+        d.packetLost(1, 5 * MS);
+        long r2 = d.register(0, 12, tiles(2), 3000); // the forced re-send, queued
+        assertThat(d.oldestUnhealedLossNanos()).isEmpty();
+        d.packetSent(r2, 2, 400 * MS); // leaves the pacer after a long queue
+        d.packetSent(r2, 3, 410 * MS);
+        assertThat(d.oldestUnhealedLossNanos()).hasValue(400 * MS);
+        d.packetLost(2, 450 * MS); // lost again (a black hole)
+        long r3 = d.register(0, 13, tiles(2), 3000);
+        d.packetSent(r3, 4, 500 * MS);
+        assertThat(d.oldestUnhealedLossNanos()).as("not restarted by later replacements").hasValue(400 * MS);
     }
 }

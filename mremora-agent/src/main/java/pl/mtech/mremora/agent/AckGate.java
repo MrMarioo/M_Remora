@@ -34,6 +34,28 @@ final class AckGate {
         return true;
     }
 
+    /** @return whether no frame waits for its ack (the transport supervisor's "no TCP frame outstanding") */
+    synchronized boolean idle() {
+        return !busy;
+    }
+
+    /**
+     * Waits at most {@code timeout} until no frame waits for its ack; does not wait after {@link #close()}.
+     *
+     * @return whether the gate is idle (and not closed)
+     */
+    synchronized boolean awaitIdle(java.time.Duration timeout) throws InterruptedException {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        while (busy && !closed) {
+            long left = deadline - System.nanoTime();
+            if (left <= 0) {
+                break;
+            }
+            wait(Math.max(1, left / 1_000_000));
+        }
+        return !busy && !closed;
+    }
+
     /** @return whether {@link #close()} was called: the session is over */
     synchronized boolean isClosed() {
         return closed;

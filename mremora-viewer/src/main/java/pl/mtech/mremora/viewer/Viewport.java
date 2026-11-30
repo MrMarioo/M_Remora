@@ -49,8 +49,9 @@ record Viewport(int imageWidth, int imageHeight, double x, double y, double widt
     }
 
     private ImagePoint map(double vx, double vy) {
-        int px = (int) Math.floor((vx - x) / width * imageWidth);
-        int py = (int) Math.floor((vy - y) / height * imageHeight);
+        // Multiply first: (v / size) * image loses the exact result at 1:1 (965 / 1440 * 1440 = 964.99...).
+        int px = (int) Math.floor((vx - x) * imageWidth / width);
+        int py = (int) Math.floor((vy - y) * imageHeight / height);
         return new ImagePoint(clamp(px, imageWidth - 1), clamp(py, imageHeight - 1));
     }
 

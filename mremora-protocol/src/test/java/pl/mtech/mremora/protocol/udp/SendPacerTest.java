@@ -40,6 +40,43 @@ class SendPacerTest {
     }
 
     @Test
+    void burstScalesWithRate() {
+        SendPacer p = new SendPacer(0);
+        assertThat(p.burstBytes()).isEqualTo(16 * 1024);
+        long t = 0;
+        while (p.rateBitsPerSecond() < 100_000_000L) {
+            t += RTT;
+            p.onAcked(perRtt(p.rateBitsPerSecond()), RTT, t);
+        }
+        assertThat(p.rateBitsPerSecond()).isGreaterThanOrEqualTo(100_000_000L);
+        assertThat(p.burstBytes()).isEqualTo(
+                (int) Math.max(16 * 1024, p.rateBitsPerSecond() / 8 * SendPacer.MAX_TIMER_SLACK_NANOS / 1_000_000_000L));
+        assertThat(p.burstBytes()).isGreaterThanOrEqualTo(250_000);
+    }
+
+    @Test
+    void coarseWakeupReleasesSlack() {
+        SendPacer p = new SendPacer(0);
+        long t = 0;
+        while (p.rateBitsPerSecond() < 50_000_000L) {
+            t += RTT;
+            p.onAcked(perRtt(p.rateBitsPerSecond()), RTT, t);
+        }
+        // drain the bucket, then wake up 15.6 ms later
+        while (p.nanosUntilAllowed(1200, t) == 0) {
+            p.consumed(1200, t);
+        }
+        t += 15_600_000L;
+        int sent = 0;
+        while (p.nanosUntilAllowed(1200, t) == 0) {
+            p.consumed(1200, t);
+            sent += 1200;
+        }
+        long expected = p.rateBitsPerSecond() / 8 * 15_600_000L / 1_000_000_000L;
+        assertThat(sent).isGreaterThan(16 * 1024 * 3).isGreaterThanOrEqualTo((int) (expected - 2400));
+    }
+
+    @Test
     void slowStartDoublesPerRtt() {
         SendPacer p = new SendPacer(0);
         p.onAcked(perRtt(5_000_000), RTT, RTT);
