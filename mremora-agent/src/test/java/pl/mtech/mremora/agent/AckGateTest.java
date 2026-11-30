@@ -127,4 +127,61 @@ class AckGateTest {
 
         assertThat(isFree(gate)).isTrue();
     }
+
+    @Test
+    void idleUntilSentAndAgainOnceAcked() {
+        assertThat(gate.idle()).isTrue();
+        gate.sent(3);
+        assertThat(gate.idle()).isFalse();
+        gate.acked(2);
+        assertThat(gate.idle()).isFalse();
+        gate.acked(3);
+        assertThat(gate.idle()).isTrue();
+    }
+
+    @Test
+    void awaitIdleReturnsAtOnceWhenIdle() throws InterruptedException {
+        assertThat(gate.awaitIdle(Duration.ZERO)).isTrue();
+    }
+
+    @Test
+    void awaitIdleGivesUpWhileAFrameWaits() throws InterruptedException {
+        gate.sent(4);
+        long started = System.nanoTime();
+
+        assertThat(gate.awaitIdle(Duration.ofMillis(100))).isFalse();
+
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isGreaterThanOrEqualTo(Duration.ofMillis(100));
+        assertThat(gate.idle()).isFalse();
+    }
+
+    @Test
+    void awaitIdleWakesOnTheAck() throws Exception {
+        gate.sent(4);
+        var result = new java.util.concurrent.CompletableFuture<Boolean>();
+        waiter = Thread.ofPlatform().start(() -> {
+            try {
+                result.complete(gate.awaitIdle(WAIT));
+            } catch (InterruptedException e) {
+                result.complete(null);
+            }
+        });
+        long deadline = System.nanoTime() + WAIT.toNanos();
+        while (waiter.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+            Thread.sleep(1);
+        }
+        assertThat(waiter.getState()).isEqualTo(Thread.State.TIMED_WAITING);
+
+        gate.acked(4);
+
+        assertThat(result.get(WAIT.toMillis(), TimeUnit.MILLISECONDS)).isTrue();
+    }
+
+    @Test
+    void awaitIdleAfterCloseDoesNotWait() throws InterruptedException {
+        gate.sent(4);
+        gate.close();
+
+        assertThat(gate.awaitIdle(WAIT)).isFalse();
+    }
 }

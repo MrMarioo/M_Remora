@@ -2,19 +2,43 @@ package pl.mtech.mremora.viewer;
 
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import pl.mtech.mremora.protocol.netty.ImpairmentSwitch;
+import pl.mtech.mremora.protocol.netty.LinkImpairment;
 import pl.mtech.mremora.protocol.FrameUpdate;
 import pl.mtech.mremora.protocol.ScreenInfo;
 import pl.mtech.mremora.protocol.StreamConfig;
 import pl.mtech.mremora.protocol.TileUpdate;
+import pl.mtech.mremora.protocol.TransportState;
+import pl.mtech.mremora.protocol.udp.CompleteRect;
 
 /**
  * One viewer session without UI: an {@link AgentConnection} whose frames are decoded by a {@link FrameDecoder}
- * (protocol v1) or a {@link TileDecoder} (v2) and whose mouse input comes from an {@link InputTranslator}.
- * On v2 a tile frame the decoder cannot read ends the session with {@code Bye("protocol error")}.
+ * (protocol v1) or a {@link TileDecoder} (v2, and v3 with {@code TransportState(TCP)}) and whose mouse input comes
+ * from an {@link InputTranslator}. On v2 a tile frame the decoder cannot read ends the session with
+ * {@code Bye("protocol error")}.
+ *
+ * <p>On v3 with {@code TransportState(UDP)} the picture comes as UDP rectangles, decoded by a {@link UdpTileDecoder}
+ * and acknowledged over UDP (never with {@code FrameAck}); a rectangle that cannot be decoded, or a batch the UI cannot
+ * take yet, is reported dropped (the agent resends its tiles) and the session goes on, while a stream larger than the
+ * agent's screen or a throwing {@link Listener#onUdpTiles} ends it with {@code Bye("protocol error")}. The paths
+ * are chosen by what arrives, not by the {@code TransportState}: UDP rectangles are applied whenever they come,
+ * also before the {@code TransportState} that announces them.
+ *
+ * <p>Epochs (v3): one {@link PictureEpochs} owns the picture epoch across both channels. A TCP frame is tagged on
+ * arrival with the epoch of the last {@code TransportState}; if that is below the current epoch when the frame is
+ * ready for the UI, it is not shown but still acknowledged with {@code FrameAck} (the agent's capture gate waits for
+ * it). Every {@code TransportState} also {@link UdpTileDecoder#raiseEpoch raises} the UDP decoder's epoch, so late UDP
+ * rectangles from before a fall to TCP are dropped.
+ *
+ * <p>Mouse input: the {@link InputTranslator} feeds {@link AgentConnection#input()} (numbered events on v3, over the
+ * channel of the latest {@code TransportState}). {@link #transportLabel()} tells the user which transport carries
+ * the session.
  *
  * <p>All {@link Listener} calls go through the {@code ui} executor; the UI uses {@link #input()} only on its own thread
  * and never waits for the network.
@@ -39,25 +63,46 @@ final class ViewerSession {
         void onTiles(DecodedTiles tiles);
 
         /**
+         * A decoded batch of changed rectangles of the UDP picture (protocol v3, {@link UdpTileDecoder}) is ready to
+         * be applied to the stream image. Returns whether it was applied: {@code false} (e.g. the view does not exist
+         * yet) reports its rectangles dropped, so the agent sends their tiles again; if this throws, the session
+         * ends with {@code Bye("protocol error")}. By default it is applied like a tile frame.
+         */
+        default boolean onUdpTiles(DecodedTiles tiles) {
+            onTiles(tiles);
+            return true;
+        }
+
+        /**
          * The session ended; called exactly once. No {@link #onFrame} or {@link #onTiles} follows it only when
          * {@code ui} is a single-threaded FIFO executor such as {@code Platform::runLater}.
          */
         void onClosed(String reason);
     }
 
+    /** Overlay text after a fall from UDP to TCP with a reduced picture (decision of 2026-11-28). */
+    static final String FALLBACK_LABEL = "Problemy z siecią – połączenie przez TCP (obniżona jakość)";
+    /** Overlay text after a fall from UDP to TCP at the resolution the viewer asked for. */
+    static final String FALLBACK_FULL_LABEL = "Problemy z siecią – połączenie przez TCP";
+
     private final AgentConnection connection;
     private final InputTranslator input;
+    private final TransportLabel transportLabel;
+    private final UdpTileDecoder udpTiles;
     private CompletableFuture<Void> disconnected;
     /** UI thread only: the last {@link StreamConfig} sent, {@code null} before the first. */
     private StreamConfig lastStreamConfig;
 
-    private ViewerSession(AgentConnection connection) {
+    private ViewerSession(AgentConnection connection, TransportLabel transportLabel, UdpTileDecoder udpTiles) {
         this.connection = connection;
-        this.input = new InputTranslator(connection::sendInput);
+        this.input = new InputTranslator(connection.input());
+        this.transportLabel = transportLabel;
+        this.udpTiles = udpTiles;
     }
 
     /**
-     * Connects to an agent; see {@link AgentConnection#connect} for the handshake.
+     * Connects to an agent, proposing {@link AgentConnection#defaultProtocolVersion()}; see
+     * {@link AgentConnection#connect} for the handshake.
      *
      * @param ui runs the listener calls, normally {@code Platform::runLater}
      * @return completes with the established session, or fails with the same exception as
@@ -65,22 +110,44 @@ final class ViewerSession {
      */
     static CompletableFuture<ViewerSession> open(String host, int port, String pairingCode, Executor ui,
                                                  Listener listener) {
-        return open(host, port, pairingCode, AgentConnection.DEFAULT_PROTOCOL_VERSION, ui, listener);
+        return open(host, port, pairingCode, AgentConnection.defaultProtocolVersion(), ui, listener);
     }
 
     /** Like {@link #open(String, int, String, Executor, Listener)}, proposing {@code protocolVersion}. */
     static CompletableFuture<ViewerSession> open(String host, int port, String pairingCode, int protocolVersion,
                                                  Executor ui, Listener listener) {
+        return open(host, port, pairingCode, protocolVersion, ui, listener, null);
+    }
+
+    /**
+     * Like {@link #open(String, int, String, int, Executor, Listener)}; a non-null {@code udpSwitch} lets a test
+     * block and restore the v3 UDP channel at runtime (the developer property still sets the static impairment).
+     */
+    static CompletableFuture<ViewerSession> open(String host, int port, String pairingCode, int protocolVersion,
+                                                 Executor ui, Listener listener, ImpairmentSwitch udpSwitch) {
         Objects.requireNonNull(ui, "ui");
         Objects.requireNonNull(listener, "listener");
         // Completed on the connection's thread before any frame is read; the tile sink and the corrupt callback
         // run later, so thenAccept on it acts at once and never waits.
         CompletableFuture<AgentConnection> established = new CompletableFuture<>();
+        TransportLabel transportLabel = new TransportLabel();
         FrameDecoder frames = new FrameDecoder(ui, listener::onFrame);
+        PictureEpochs epochs = new PictureEpochs();
+        // TCP frame sequence -> epoch of the last TransportState when its first part arrived (connection loop);
+        // removed when the frame is ready for the UI.
+        Map<Long, Integer> tcpFrameEpochs = new ConcurrentHashMap<>();
         // Tile parts are offered only after the handshake, but the established future may be completed a moment
         // later (on the caller's thread), so the decoder waits for it instead of reading an unknown screen.
         TileDecoder tiles = new TileDecoder(() -> awaitScreen(established), ui,
                 decoded -> {
+                    Integer frameEpoch = tcpFrameEpochs.remove(decoded.sequence());
+                    if (frameEpoch != null && !epochs.isCurrent(frameEpoch)) {
+                        // A newer picture (UDP, or a later fall) owns the image: skip it, but free the agent's gate.
+                        LOG.log(Level.DEBUG, "Skipping TCP frame {0} of the old epoch {1}", decoded.sequence(),
+                                frameEpoch);
+                        established.thenAccept(c -> c.sendFrameAck(decoded.sequence()));
+                        return;
+                    }
                     try {
                         listener.onTiles(decoded);
                     } catch (Throwable e) {
@@ -92,6 +159,19 @@ final class ViewerSession {
                     established.thenAccept(c -> c.sendFrameAck(decoded.sequence()));
                 },
                 reason -> established.thenAccept(c -> c.abort(reason)));
+        UdpTileDecoder udpTiles = new UdpTileDecoder(() -> awaitScreen(established), ui, listener::onUdpTiles,
+                new UdpTileDecoder.Outcomes() {
+                    @Override
+                    public void applied(long rectId) {
+                        established.thenAccept(c -> c.udpRectApplied(rectId));
+                    }
+
+                    @Override
+                    public void dropped(long rectId) {
+                        established.thenAccept(c -> c.udpRectDropped(rectId));
+                    }
+                },
+                reason -> established.thenAccept(c -> c.abort(reason)));
         AgentConnection.Listener connectionListener = new AgentConnection.Listener() {
             @Override
             public void onFrame(FrameUpdate frame) {
@@ -100,7 +180,22 @@ final class ViewerSession {
 
             @Override
             public void onTiles(TileUpdate part) {
+                tcpFrameEpochs.putIfAbsent(part.sequence(), epochs.tcpEpoch());
                 tiles.offer(part);
+            }
+
+            @Override
+            public void onUdpRect(CompleteRect rect) {
+                epochs.onUdpEpoch(rect.epoch());
+                udpTiles.offer(rect);
+            }
+
+            @Override
+            public void onTransportState(TransportState state) {
+                LOG.log(Level.INFO, "Picture transport: {0}", state);
+                epochs.onTransportState(state);
+                udpTiles.raiseEpoch(state.epoch());
+                transportLabel.onTransportState(state);
             }
 
             @Override
@@ -108,15 +203,18 @@ final class ViewerSession {
                 // Closed before onClosed is queued: no frame delivery runs after it on a FIFO executor.
                 frames.close();
                 tiles.close();
+                udpTiles.close();
                 ui.execute(() -> listener.onClosed(reason));
             }
         };
         CompletableFuture<AgentConnection> connecting;
         try {
-            connecting = AgentConnection.connect(host, port, pairingCode, protocolVersion, connectionListener);
+            connecting = AgentConnection.connect(host, port, pairingCode, protocolVersion, connectionListener,
+                    LinkImpairment.fromSystemProperty(), udpSwitch);
         } catch (RuntimeException e) {
             frames.close();
             tiles.close();
+            udpTiles.close();
             throw e;
         }
         CompletableFuture<ViewerSession> result = new CompletableFuture<>();
@@ -124,11 +222,12 @@ final class ViewerSession {
             if (error != null) {
                 frames.close();
                 tiles.close();
+                udpTiles.close();
                 result.completeExceptionally(error);
                 return;
             }
             established.complete(connection);
-            if (!result.complete(new ViewerSession(connection))) {
+            if (!result.complete(new ViewerSession(connection, transportLabel, udpTiles))) {
                 // The caller gave up waiting (e.g. cancelled): nobody owns this session. The listener still gets
                 // onClosed("closed by viewer"); the UI never cancels, so this is accepted.
                 connection.close();
@@ -173,6 +272,31 @@ final class ViewerSession {
         connection.sendStreamConfig(config);
     }
 
+    /**
+     * The transport of the session for the overlay, as the latest {@code TransportState} announces it: {@code "UDP"},
+     * {@code "TCP"} (no UDP failure, e.g. TCP from the start), {@link #FALLBACK_LABEL} (TCP after a UDP failure with
+     * the agent's cap reducing the picture) or {@link #FALLBACK_FULL_LABEL} (TCP after a UDP failure at the asked-for
+     * resolution). {@code reduced} is the agent's value when it announced the period; a later {@code StreamConfig}
+     * does not change the text. Empty before the first {@code TransportState} and always on v1/v2, which have no
+     * choice of transport. Any thread.
+     */
+    String transportLabel() {
+        return transportLabel.text();
+    }
+
+    /**
+     * UDP rectangles dropped so far because their epoch was older than the picture's (e.g. late datagrams from before
+     * a fall to TCP). Testy. Any thread.
+     */
+    long staleEpochRectsDropped() {
+        return udpTiles.staleEpochDrops();
+    }
+
+    /** Tests: the session's UDP channel; {@code null} before the agent's {@code UdpSetup} and on v1/v2. */
+    ViewerUdpLink udpLink() {
+        return connection.udpLink();
+    }
+
     /** Mouse input for the agent; UI thread only. Input after the session ended is dropped. */
     InputTranslator input() {
         return input;
@@ -199,5 +323,29 @@ final class ViewerSession {
             disconnected = done;
         }
         return disconnected;
+    }
+
+    /** The transport shown to the user; written on the connection's thread, read by the UI. */
+    private static final class TransportLabel {
+
+        private volatile String text = "";
+
+        void onTransportState(TransportState state) {
+            text = label(state);
+        }
+
+        private static String label(TransportState state) {
+            if (state.mode() == TransportState.Mode.UDP) {
+                return "UDP";
+            }
+            if (!state.udpFailed()) {
+                return "TCP";
+            }
+            return state.reduced() ? FALLBACK_LABEL : FALLBACK_FULL_LABEL;
+        }
+
+        String text() {
+            return text;
+        }
     }
 }
