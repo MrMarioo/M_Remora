@@ -325,6 +325,11 @@ public final class TransportSupervisor {
         return state;
     }
 
+    /** Tests: whether a rectangle was done in the current UDP period, i.e. UDP has worked (see {@link #fall}). */
+    boolean doneThisPeriod() {
+        return doneThisPeriod;
+    }
+
     /** The agent's stream limit: {@link #FALLBACK_CAP} in {@link State#TCP_FALLBACK}, otherwise none. */
     StreamConfig cap() {
         return state == State.TCP_FALLBACK ? FALLBACK_CAP : StreamConfig.FULL_RESOLUTION;
