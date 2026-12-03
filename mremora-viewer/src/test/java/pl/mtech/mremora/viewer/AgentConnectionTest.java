@@ -33,6 +33,8 @@ import pl.mtech.mremora.protocol.MouseMove;
 import pl.mtech.mremora.protocol.ScreenInfo;
 import pl.mtech.mremora.protocol.StreamConfig;
 import pl.mtech.mremora.protocol.TileUpdate;
+import pl.mtech.mremora.protocol.TransportState;
+import pl.mtech.mremora.protocol.udp.CompleteRect;
 import pl.mtech.mremora.testkit.MutableClock;
 
 /** {@link AgentConnection} against a real {@link AgentServer} over loopback. */
@@ -207,13 +209,15 @@ class AgentConnectionTest {
     }
 
     @Test
-    void defaultViewerAndAgentTalkV2() throws Exception {
+    void defaultViewerAndAgentTalkV3OverUdp() throws Exception {
         AgentConnection connection = AgentConnection.connect("127.0.0.1", port, ui.lastCode(), listener)
                 .get(WAIT.toMillis(), TimeUnit.MILLISECONDS);
         connections.add(connection);
 
-        assertThat(connection.protocolVersion()).isEqualTo(2);
-        assertThat(poll(() -> listener.tiles() >= 1, WAIT)).isTrue();
+        assertThat(connection.protocolVersion()).isEqualTo(3);
+        assertThat(poll(() -> server.lastUdpOutcome().isPresent(), WAIT)).isTrue();
+        assertThat(server.lastUdpOutcome()).contains(TransportState.Mode.UDP);
+        assertThat(poll(() -> listener.udpRects() >= 1, WAIT)).isTrue();
         assertThat(listener.frames()).isZero();
     }
 
@@ -302,6 +306,7 @@ class AgentConnectionTest {
 
         private final AtomicInteger frames = new AtomicInteger();
         private final AtomicInteger tiles = new AtomicInteger();
+        private final AtomicInteger udpRects = new AtomicInteger();
         private final List<String> closedReasons = new ArrayList<>();
 
         @Override
@@ -315,6 +320,11 @@ class AgentConnectionTest {
         }
 
         @Override
+        public void onUdpRect(CompleteRect rect) {
+            udpRects.incrementAndGet();
+        }
+
+        @Override
         public synchronized void onClosed(String reason) {
             closedReasons.add(reason);
         }
@@ -325,6 +335,10 @@ class AgentConnectionTest {
 
         int tiles() {
             return tiles.get();
+        }
+
+        int udpRects() {
+            return udpRects.get();
         }
 
         synchronized List<String> closedReasons() {

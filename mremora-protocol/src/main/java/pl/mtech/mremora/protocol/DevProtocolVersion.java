@@ -4,8 +4,8 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 
 /**
- * Developer opt-in to another protocol version than the default, e.g. {@code -Dmremora.dev.protocolVersion=3} to try
- * the UDP channel before it is on by default. Read by the agent (highest version offered) and the viewer (version
+ * Developer override of the default protocol version, e.g. {@code -Dmremora.dev.protocolVersion=2} on either side to
+ * keep the session on TCP. Read by the agent (highest version offered) and the viewer (version
  * proposed when none is given).
  */
 public final class DevProtocolVersion {

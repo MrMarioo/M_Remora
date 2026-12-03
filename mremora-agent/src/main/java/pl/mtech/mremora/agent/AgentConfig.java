@@ -19,7 +19,7 @@ public record AgentConfig(int port, Duration handshakeTimeout, Duration heartbea
 
     public static final int DEFAULT_PORT = 7420;
 
-    /** Highest protocol version this agent can speak (v3: UDP setup, picture still over TCP), whatever {@link Hello#PROTOCOL_VERSION} says. */
+    /** Highest protocol version this agent can speak (v3: picture and mouse over UDP), whatever {@link Hello#PROTOCOL_VERSION} says. */
     public static final int HIGHEST_PROTOCOL_VERSION = 3;
 
     public AgentConfig {
@@ -44,13 +44,13 @@ public record AgentConfig(int port, Duration handshakeTimeout, Duration heartbea
      */
     public static final int DEFAULT_PROTOCOL_VERSION = Math.min(Hello.PROTOCOL_VERSION, HIGHEST_PROTOCOL_VERSION);
 
-    /** Stage 1 defaults on the given port, offering {@link #DEFAULT_PROTOCOL_VERSION}. */
+    /** Defaults on the given port, offering {@link #DEFAULT_PROTOCOL_VERSION}. */
     public static AgentConfig defaults(int port) {
         return new AgentConfig(port, Duration.ofSeconds(5), Duration.ofSeconds(2), Duration.ofSeconds(6), 30,
                 DEFAULT_PROTOCOL_VERSION);
     }
 
-    /** A copy offering {@code version} instead (e.g. the developer opt-in {@code mremora.dev.protocolVersion}). */
+    /** A copy offering {@code version} instead (e.g. the developer override {@code mremora.dev.protocolVersion}). */
     public AgentConfig withMaxProtocolVersion(int version) {
         return new AgentConfig(port, handshakeTimeout, heartbeatInterval, idleTimeout, maxFps, version);
     }

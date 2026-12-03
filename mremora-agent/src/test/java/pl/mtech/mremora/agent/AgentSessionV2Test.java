@@ -319,19 +319,17 @@ class AgentSessionV2Test {
         WireClient viewer = WireClient.connect(port);
         clients.add(viewer);
 
-        viewer.send(new Hello(3, Hello.Role.VIEWER, ui.lastCode()));
+        viewer.send(new Hello(4, Hello.Role.VIEWER, ui.lastCode()));
 
-        assertThat(viewer.receive(WAIT)).isEqualTo(new Hello(2, Hello.Role.AGENT, ""));
+        assertThat(viewer.receive(WAIT)).isEqualTo(new Hello(3, Hello.Role.AGENT, ""));
         assertThat(viewer.receive(WAIT)).isEqualTo(screen.info());
-        assertThat(receiveFrame(viewer)).isNotEmpty();
     }
 
     @Test
-    void defaultAgentSpeaksV2WithAHelloCarryingTheCurrentVersion() throws InterruptedException {
+    void defaultAgentSpeaksV2WithAV2Viewer() throws InterruptedException {
         server = new AgentServer(AgentConfig.defaults(0), screen, screen, new PairingCodes(clock, new Random(1)), ui);
         port = server.start();
-        assertThat(Hello.PROTOCOL_VERSION).isEqualTo(2);
-        WireClient viewer = authenticate(Hello.PROTOCOL_VERSION);
+        WireClient viewer = authenticate(2);
 
         assertThat(receiveFrame(viewer)).isNotEmpty();
     }

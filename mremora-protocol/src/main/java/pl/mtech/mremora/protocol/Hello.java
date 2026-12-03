@@ -9,7 +9,7 @@ import java.util.Objects;
 public record Hello(int protocolVersion, Role role, String pairingCode) implements Message {
 
     /** Current wire protocol version. */
-    public static final int PROTOCOL_VERSION = 2;
+    public static final int PROTOCOL_VERSION = 3;
 
     public enum Role { AGENT, VIEWER }
 

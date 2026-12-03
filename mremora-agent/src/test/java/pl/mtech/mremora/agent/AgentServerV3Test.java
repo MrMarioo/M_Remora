@@ -454,11 +454,11 @@ class AgentServerV3Test {
     }
 
     @Test
-    void defaultAgentOpensNoUdpPort() {
+    void defaultAgentOpensAUdpPort() {
         server = new AgentServer(AgentConfig.defaults(0), screen, screen, new PairingCodes(clock, new Random(1)), ui);
         server.start();
 
-        assertThat(server.udpPort()).isEqualTo(-1);
+        assertThat(server.udpPort()).isPositive();
     }
 
     @Test

@@ -45,10 +45,10 @@ If UDP dies in the middle of a session, the picture and the mouse switch to TCP 
 and the viewer overlay says "Problemy z siecią – połączenie przez TCP (obniżona jakość)". When UDP is stable again,
 the session returns to it by itself.
 
-Protocol v3 (UDP) is opt-in for now. Until it becomes the default, set this on **both** the agent and the viewer:
+UDP is used by default. To force plain TCP, start the agent or the viewer (either one is enough) with:
 
 ```bash
-JAVA_TOOL_OPTIONS="-Dmremora.dev.protocolVersion=3"
+JAVA_TOOL_OPTIONS="-Dmremora.dev.protocolVersion=2"
 ```
 
 Older agents and viewers (v1, v2) keep working: the two sides use the highest version both speak.
