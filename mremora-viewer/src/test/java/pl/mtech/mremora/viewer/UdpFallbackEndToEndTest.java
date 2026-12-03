@@ -115,6 +115,7 @@ class UdpFallbackEndToEndTest {
         int[] a = noise(1);
         connect(LinkImpairment.NONE, a);
         expect(BIG_W, BIG_H, a, 1, WAIT.multipliedBy(2));
+        awaitUdpWorked();
         assertThat(server.currentTransport()).contains(State.UDP);
 
         Changer changer = startChanging(a, 100);
@@ -133,6 +134,7 @@ class UdpFallbackEndToEndTest {
         int[] a = noise(1);
         connect(LinkImpairment.NONE, a);
         expect(BIG_W, BIG_H, a, 1, WAIT.multipliedBy(2));
+        awaitUdpWorked();
 
         block(direction, true);
         List<TransportSupervisor.Switch> switches = awaitSwitches(1);
@@ -146,6 +148,7 @@ class UdpFallbackEndToEndTest {
         int[] a = noise(1);
         connect(LinkImpairment.NONE, a);
         expect(BIG_W, BIG_H, a, 1, WAIT.multipliedBy(2));
+        awaitUdpWorked();
 
         block("both", true);
         awaitSwitches(1);
@@ -182,6 +185,7 @@ class UdpFallbackEndToEndTest {
         startAgent(LinkImpairment.NONE, Duration.ofSeconds(2), SupervisorTimings.DEFAULT, s -> { });
         openViewer();
         expect(BIG_W, BIG_H, a, 1, WAIT.multipliedBy(2));
+        awaitUdpWorked();
 
         Changer changer = startChanging(a, 100);
         long blocked = System.nanoTime();
@@ -644,6 +648,7 @@ class UdpFallbackEndToEndTest {
         int[] a = noise(1);
         connect(LinkImpairment.NONE, a);
         expect(SMALL_W, SMALL_H, a, 1, WAIT);
+        awaitUdpWorked();
 
         int cycles = 5;
         for (int i = 0; i < cycles; i++) {
@@ -681,6 +686,7 @@ class UdpFallbackEndToEndTest {
         int[] a = noise(1);
         connect(LinkImpairment.NONE, a);
         expect(SMALL_W, SMALL_H, a, 1, WAIT);
+        awaitUdpWorked();
         AgentTestHooks.UdpSocket socket = AgentTestHooks.udpSocket(server);
 
         socket.closeUnexpectedly();
@@ -731,6 +737,7 @@ class UdpFallbackEndToEndTest {
         int[] a = noise(1);
         connect(LinkImpairment.NONE, a);
         expect(SMALL_W, SMALL_H, a, 1, WAIT);
+        awaitUdpWorked();
         ViewerUdpLink link = session.udpLink();
         assertThat(link).isNotNull();
 
@@ -834,6 +841,15 @@ class UdpFallbackEndToEndTest {
         assertThat(server.currentTransport()).contains(State.TCP_FALLBACK);
         awaitLabel(label);
         assertThat(listener.closedReason()).as("session still open").isNull();
+    }
+
+    /**
+     * Waits until the agent got the first done report. The picture shows on the viewer before that report is sent (up
+     * to 25 ms later), so a test that breaks UDP right after {@link #expect} may cut it off; UDP then never worked for
+     * the agent and the fall goes to TCP_START instead of TCP_FALLBACK.
+     */
+    private void awaitUdpWorked() throws InterruptedException {
+        awaitTrue(() -> AgentTestHooks.udpWorked(server), WAIT, "done report at the agent");
     }
 
     private void awaitLabel(String label) throws InterruptedException {

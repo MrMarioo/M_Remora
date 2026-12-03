@@ -581,6 +581,11 @@ public final class AgentServer implements AutoCloseable {
         return session;
     }
 
+    /** Tests: whether the current session's UDP picture has worked ({@link UdpSessionLink#udpWorked}). Event loop. */
+    boolean udpWorkedOnLoop() {
+        return udpLink != null && udpLink.udpWorked();
+    }
+
     /** Tests: the worker event loop (sessions and the UDP socket); {@code null} before {@link #start()}. */
     EventLoop eventLoop() {
         return loop;

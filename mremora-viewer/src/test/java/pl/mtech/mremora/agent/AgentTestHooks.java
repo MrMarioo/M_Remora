@@ -30,6 +30,14 @@ public final class AgentTestHooks {
         });
     }
 
+    /**
+     * Whether the agent knows that the viewer applied a rectangle in the current UDP period. Until then a fall goes to
+     * {@code TCP_START}, not {@code TCP_FALLBACK}. Any thread but the event loop.
+     */
+    public static boolean udpWorked(AgentServer server) {
+        return server.eventLoop().submit(server::udpWorkedOnLoop).syncUninterruptibly().getNow();
+    }
+
     /** The server's UDP socket, captured now (the server forgets it once it died). */
     public static UdpSocket udpSocket(AgentServer server) {
         UdpEndpoint endpoint = Objects.requireNonNull(server.udpEndpoint(), "the server runs without UDP");

@@ -198,6 +198,11 @@ final class UdpSessionLink {
         }
     }
 
+    /** Tests: whether the supervisor saw a rectangle done in the current UDP period. Event loop. */
+    boolean udpWorked() {
+        return supervisor != null && supervisor.doneThisPeriod();
+    }
+
     /** Event loop: the image channel declared a {@code TILE} lost. */
     void tileLost(long nowNanos) {
         if (supervisor != null) {
