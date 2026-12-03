@@ -79,4 +79,30 @@ class ViewportTest {
         assertThat(v.toImage(980, 0)).isEmpty();
         assertThat(v.toImage(500, 540)).isEmpty();
     }
+
+    @Test
+    void mappingUsesScreenPixelsNotStreamPixels() {
+        Viewport v = Viewport.fit(2560, 1440, 1600, 900);
+        assertThat(v.toImage(1599.9, 899.9)).contains(new ImagePoint(2559, 1439));
+        assertThat(v.toImage(800, 450)).contains(new ImagePoint(1280, 720));
+    }
+
+    /**
+     * Found by the drag E2E of Task 10: at 1:1 the view pixel 965 of a 1440 px high image mapped to 964 (965 / 1440 *
+     * 1440 = 964.999... in doubles). Every view pixel of an exact 1:1 or 4:3 fit maps to its exact image pixel.
+     */
+    @Test
+    void exactScalesMapEveryPixelExactly() {
+        Viewport same = Viewport.fit(2560, 1440, 2560, 1440);
+        for (int v = 0; v < 1440; v++) {
+            assertThat(same.toImageClamped(v, v).y()).as("view %d", v).isEqualTo(v);
+        }
+        for (int v = 0; v < 2560; v++) {
+            assertThat(same.toImageClamped(v, 0).x()).as("view %d", v).isEqualTo(v);
+        }
+        Viewport down = Viewport.fit(2560, 1440, 1920, 1080);
+        for (int v = 0; v < 1080; v += 3) {
+            assertThat(down.toImageClamped(0, v).y()).as("view %d", v).isEqualTo(v * 4 / 3);
+        }
+    }
 }

@@ -18,7 +18,7 @@ class InputTranslatorTest {
 
     @BeforeEach
     void setUp() {
-        translator = new InputTranslator(out::add);
+        translator = new InputTranslator(new LegacyInput(out::add));
         translator.setViewport(Viewport.fit(32, 16, 64, 32));
     }
 
@@ -169,5 +169,93 @@ class InputTranslatorTest {
         translator.scrolled(Double.POSITIVE_INFINITY, 40);
         translator.scrolled(-40, 40);
         assertThat(out).containsExactly(new MouseWheel(1));
+    }
+
+    // v3: what the translator tells its InputSink (positions for buttons and the wheel).
+
+    /** Records the sink calls as text. */
+    private static final class RecordingSink implements InputSink {
+        final List<String> calls = new ArrayList<>();
+
+        @Override
+        public void move(int x, int y) {
+            calls.add("move " + x + "," + y);
+        }
+
+        @Override
+        public void button(MouseButton.Button button, boolean pressed, int x, int y) {
+            calls.add((pressed ? "press " : "release ") + button + " " + x + "," + y);
+        }
+
+        @Override
+        public void wheel(int notches, int x, int y) {
+            calls.add("wheel " + notches + " " + x + "," + y);
+        }
+    }
+
+    @Test
+    void sinkGetsButtonPositions() {
+        RecordingSink sink = new RecordingSink();
+        InputTranslator t = new InputTranslator(sink);
+        t.setViewport(Viewport.fit(32, 16, 64, 32));
+
+        t.pressed(MouseButton.Button.LEFT, 20, 10);
+        t.moved(500, -50);
+        t.released(MouseButton.Button.LEFT, 500, -50);
+
+        assertThat(sink.calls).containsExactly("press LEFT 10,5", "move 31,0", "release LEFT 31,0");
+    }
+
+    @Test
+    void releaseInPlaceUsesTheLastPosition() {
+        RecordingSink sink = new RecordingSink();
+        InputTranslator t = new InputTranslator(sink);
+        t.setViewport(Viewport.fit(32, 16, 64, 32));
+        t.pressed(MouseButton.Button.RIGHT, 20, 10);
+        t.moved(30, 12);
+
+        t.releaseAll();
+
+        assertThat(sink.calls).containsExactly("press RIGHT 10,5", "move 15,6", "release RIGHT 15,6");
+    }
+
+    @Test
+    void wheelAtThePointerPosition() {
+        RecordingSink sink = new RecordingSink();
+        InputTranslator t = new InputTranslator(sink);
+        t.setViewport(Viewport.fit(32, 16, 64, 32));
+
+        t.scrolled(-40, 40, 20, 10);
+
+        assertThat(sink.calls).containsExactly("wheel 1 10,5");
+    }
+
+    @Test
+    void wheelOutsideTheImageUsesTheLastPointerPosition() {
+        RecordingSink sink = new RecordingSink();
+        InputTranslator t = new InputTranslator(sink);
+        t.setViewport(Viewport.fit(32, 16, 100, 32)); // pillarbox: x < 18 is outside
+        t.moved(30, 10);
+
+        t.scrolled(-40, 40, 5, 10);
+
+        assertThat(sink.calls).containsExactly("move 6,5", "wheel 1 6,5");
+    }
+
+    @Test
+    void legacyWheelWithPositionIsStillAPlainMouseWheel() {
+        translator.scrolled(-40, 40, 20, 10);
+        assertThat(out).containsExactly(new MouseWheel(1));
+    }
+
+    @Test
+    void wheelOffTheImageBeforeAnyMoveUsesTheNearestEdge() {
+        RecordingSink sink = new RecordingSink();
+        InputTranslator t = new InputTranslator(sink);
+        t.setViewport(Viewport.fit(32, 16, 100, 32)); // pillarbox: image at x 18..81
+
+        t.scrolled(-40, 40, 95, 10);
+
+        assertThat(sink.calls).containsExactly("wheel 1 31,5");
     }
 }
