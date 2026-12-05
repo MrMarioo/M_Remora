@@ -60,7 +60,7 @@ final class TileFrameEncoder {
                            List<byte[]> data) {}
 
     private final ScreenCapturer capturer;
-    private final CaptureTimings timings = new CaptureTimings(line -> LOG.log(Level.INFO, line));
+    private final CaptureTimings timings;
     private final FrameScaler scaler = new FrameScaler();
     private final JpegFrameEncoder jpeg = new JpegFrameEncoder(JpegFrameEncoder.DEFAULT_QUALITY);
     private volatile StreamConfig config = StreamConfig.FULL_RESOLUTION;
@@ -73,7 +73,13 @@ final class TileFrameEncoder {
     private volatile StreamSize captureSize;
 
     TileFrameEncoder(ScreenCapturer capturer) {
+        this(capturer, new CaptureTimings(line -> LOG.log(Level.INFO, line)));
+    }
+
+    /** With the caller's {@code timings}, e.g. one that a prefetching capturer also reports its grabs to. */
+    TileFrameEncoder(ScreenCapturer capturer, CaptureTimings timings) {
         this.capturer = capturer;
+        this.timings = Objects.requireNonNull(timings, "timings");
     }
 
     /** The capture loops report here how long they waited for a capture to be admitted. */
