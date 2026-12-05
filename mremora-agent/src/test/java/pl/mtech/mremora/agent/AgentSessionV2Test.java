@@ -256,6 +256,23 @@ class AgentSessionV2Test {
     }
 
     @Test
+    void sessionEndStopsThePrefetchThread() throws InterruptedException {
+        startServer();
+        WireClient viewer = authenticate(2);
+        receiveFrame(viewer);
+        assertThat(await(() -> prefetchThreadAlive())).isTrue();
+
+        viewer.send(new Bye("closed by viewer"));
+
+        assertThat(await(() -> !prefetchThreadAlive())).isTrue();
+    }
+
+    private static boolean prefetchThreadAlive() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .anyMatch(t -> t.getName().equals(PrefetchingCapturer.THREAD_NAME) && t.isAlive());
+    }
+
+    @Test
     void v1ViewerStillGetsFrameUpdates() throws InterruptedException {
         startServer();
         WireClient viewer = authenticate(1);

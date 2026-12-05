@@ -1,5 +1,7 @@
 package pl.mtech.mremora.agent;
 
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
@@ -34,6 +36,8 @@ import pl.mtech.mremora.protocol.udp.UdpImageSender;
  */
 final class TileFrameEncoder {
 
+    private static final Logger LOG = System.getLogger(TileFrameEncoder.class.getName());
+
     static final int MAX_PART_BYTES = 256 * 1024;
     private static final int PART_HEADER_BYTES = 17;
     private static final int RECT_HEADER_BYTES = 13;
@@ -56,6 +60,7 @@ final class TileFrameEncoder {
                            List<byte[]> data) {}
 
     private final ScreenCapturer capturer;
+    private final CaptureTimings timings;
     private final FrameScaler scaler = new FrameScaler();
     private final JpegFrameEncoder jpeg = new JpegFrameEncoder(JpegFrameEncoder.DEFAULT_QUALITY);
     private volatile StreamConfig config = StreamConfig.FULL_RESOLUTION;
@@ -68,7 +73,18 @@ final class TileFrameEncoder {
     private volatile StreamSize captureSize;
 
     TileFrameEncoder(ScreenCapturer capturer) {
+        this(capturer, new CaptureTimings(line -> LOG.log(Level.INFO, line)));
+    }
+
+    /** With the caller's {@code timings}, e.g. one that a prefetching capturer also reports its grabs to. */
+    TileFrameEncoder(ScreenCapturer capturer, CaptureTimings timings) {
         this.capturer = capturer;
+        this.timings = Objects.requireNonNull(timings, "timings");
+    }
+
+    /** The capture loops report here how long they waited for a capture to be admitted. */
+    CaptureTimings timings() {
+        return timings;
     }
 
     /** Takes effect at the next {@link #next()}. */
@@ -190,7 +206,10 @@ final class TileFrameEncoder {
     /** Captures and encodes the dirty (and forced) tiles; {@code null} when there is nothing to send. */
     private Encoded encodeNext(TileDelivery.Forced forced, int maxMergeTiles) {
         StreamConfig cfg = merge(config, cap);
+        long begin = System.nanoTime();
+        timings.start(begin);
         var capture = capturer.capture();
+        long captured = System.nanoTime();
         if (captureSize == null || captureSize.width() != capture.getWidth()
                 || captureSize.height() != capture.getHeight()) {
             captureSize = new StreamSize(capture.getWidth(), capture.getHeight());
@@ -206,6 +225,7 @@ final class TileFrameEncoder {
         int w = size.width();
         int h = size.height();
         int[] pixels = scaler.toStreamPixels(capture, size);
+        long scaled = System.nanoTime();
         BitSet dirty = DirtyTiles.find(pixels, reference, w, h);
         BitSet resent = new BitSet();
         if (forced != null && forced.epoch() == epoch) {
@@ -213,6 +233,9 @@ final class TileFrameEncoder {
             dirty.andNot(resent); // changed and forced: re-sent alone like the other forced tiles
         }
         if (dirty.isEmpty() && resent.isEmpty()) {
+            long compared = System.nanoTime();
+            timings.captured(captured - begin, scaled - captured, compared - scaled, false, forced != null,
+                    captureSize, size, compared);
             return null;
         }
         // UDP: a forced tile goes out as a rect of its own, so a lost fragment costs a one-tile re-send next time,
@@ -235,6 +258,9 @@ final class TileFrameEncoder {
                 System.arraycopy(pixels, y * w + p.x(), reference, y * w + p.x(), p.width());
             }
         }
+        long encoded = System.nanoTime();
+        timings.captured(captured - begin, scaled - captured, encoded - scaled, true, forced != null, captureSize, size,
+                encoded);
         return new Encoded(sequence++, w, h, planned, data);
     }
 

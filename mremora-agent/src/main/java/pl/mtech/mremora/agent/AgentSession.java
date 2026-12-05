@@ -52,8 +52,9 @@ import pl.mtech.mremora.protocol.input.NumberedInput;
  *
  * <p>Threads: a capture thread fills the slot (v1) or hands each frame's parts over (v2, v3); the channel's event
  * loop writes frames and owns all mutable state; a single input thread owns the v3 sequencer, injects mouse events
- * and, last, releases held buttons; in v3 a single transport thread stops the capture thread of a switch (it may
- * wait for it, the event loop never does).
+ * and, last, releases held buttons; in v2 and v3 a prefetch thread ({@link PrefetchingCapturer}) grabs the next
+ * screen image while the capture thread encodes the previous one; in v3 a single transport thread stops the capture
+ * thread of a switch (it may wait for it, the event loop never does).
  */
 final class AgentSession extends ChannelInboundHandlerAdapter {
 
@@ -64,6 +65,9 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
 
     /** How long a switch waits for the capture thread to stop before the session fails. */
     static final Duration CAPTURE_STOP_TIMEOUT = Duration.ofSeconds(2);
+
+    /** The oldest screen image the prefetch hands out, counted from the end of its grab. */
+    static final Duration PREFETCH_MAX_AGE = Duration.ofMillis(50);
 
     /** How long a final {@code Bye} may take to flush before the channel is closed anyway. */
     private static final Duration BYE_FLUSH_TIMEOUT = Duration.ofSeconds(2);
@@ -80,6 +84,8 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
     private final AckGate gate;
     /** v2 and v3 (tile stream), otherwise {@code null}. */
     private final TileFrameEncoder tileEncoder;
+    /** v2 and v3 (tile stream), otherwise {@code null}: grabs the next screen image while the previous is encoded. */
+    private final PrefetchingCapturer prefetch;
     private final Duration captureInterval;
     /**
      * Written on the event loop only (replaced by {@link #announceAndStartUdp} before it starts and by each transport
@@ -130,13 +136,17 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
             case 1 -> {
                 this.gate = null;
                 this.tileEncoder = null;
+                this.prefetch = null;
                 var producer = new FrameProducer(capturer, new JpegFrameEncoder(JpegFrameEncoder.DEFAULT_QUALITY));
                 yield new CaptureLoop(producer::next, slot, this::frameReady, this::captureFailed, interval);
             }
             case 2, 3 -> {
                 this.gate = new AckGate();
-                this.tileEncoder = new TileFrameEncoder(capturer);
-                yield new TileCaptureLoop(tileEncoder::next, gate, this::tilesReady, this::captureFailed, interval);
+                var timings = new CaptureTimings(line -> LOG.log(Level.INFO, line));
+                this.prefetch = new PrefetchingCapturer(capturer, PREFETCH_MAX_AGE, System::nanoTime, timings::grabbed);
+                this.tileEncoder = new TileFrameEncoder(prefetch, timings);
+                yield new TileCaptureLoop(tileEncoder::next, gate, this::tilesReady, this::captureFailed, interval,
+                        tileEncoder.timings());
             }
             default -> throw new IllegalArgumentException("Unsupported protocol version " + protocolVersion);
         };
@@ -190,7 +200,7 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
         }
         udpImage = image;
         captureThread = captureThread(new UdpCaptureLoop(tileEncoder::nextForUdp, image, this::captureFailed,
-                captureInterval));
+                captureInterval, tileEncoder.timings()));
         announceAndStart(new TransportState(TransportState.Mode.UDP, tileEncoder.epoch()));
     }
 
@@ -359,7 +369,8 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
         }
         udpImage = image;
         captureThread = captureThread(image == null ? newTcpLoop()
-                : new UdpCaptureLoop(tileEncoder::nextForUdp, image, this::captureFailed, captureInterval));
+                : new UdpCaptureLoop(tileEncoder::nextForUdp, image, this::captureFailed, captureInterval,
+                        tileEncoder.timings()));
         try {
             done.accept(SwitchOutcome.DONE);
         } catch (RuntimeException e) {
@@ -376,7 +387,8 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
     }
 
     private TileCaptureLoop newTcpLoop() {
-        return new TileCaptureLoop(tileEncoder::next, gate, this::tilesReady, this::captureFailed, captureInterval);
+        return new TileCaptureLoop(tileEncoder::next, gate, this::tilesReady, this::captureFailed, captureInterval,
+                tileEncoder.timings());
     }
 
     /** Transport thread: runs {@code task} on the event loop and waits for its result. */
@@ -558,6 +570,9 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
         // Interrupt first: the end hook closes the UDP link (and its image channel), and a UDP capture thread that
         // sees the channel closed without an interrupt warns that UDP died mid-session.
         captureThread.interrupt();
+        if (prefetch != null) {
+            prefetch.close(); // the capture thread may be parked on it; the prefetch thread is stopped too
+        }
         if (transportExecutor != null) {
             transportExecutor.shutdownNow(); // never waited for: a switch in progress gives up
         }

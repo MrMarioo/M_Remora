@@ -10,7 +10,8 @@ public interface ScreenCapturer {
     ScreenInfo info();
 
     /**
-     * Captures the current screen content.
+     * Captures the current screen content. The returned image is owned by the caller: the capturer must not reuse
+     * or modify it afterwards (prefetching holds on to images while the next one is grabbed).
      *
      * @return image of {@code info().width() x info().height()} physical pixels
      */

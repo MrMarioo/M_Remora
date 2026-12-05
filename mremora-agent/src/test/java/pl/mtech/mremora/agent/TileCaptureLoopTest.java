@@ -33,7 +33,8 @@ class TileCaptureLoopTest {
             encodes.incrementAndGet();
             return encoder.get();
         };
-        var loop = new TileCaptureLoop(counted, gate, parts -> { }, failures::add, Duration.ofMillis(1));
+        var loop = new TileCaptureLoop(counted, gate, parts -> { }, failures::add, Duration.ofMillis(1),
+                new CaptureTimings(line -> { }));
         thread = Thread.ofPlatform().start(loop);
         return thread;
     }
