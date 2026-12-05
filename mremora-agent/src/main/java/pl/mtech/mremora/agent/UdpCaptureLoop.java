@@ -29,21 +29,30 @@ final class UdpCaptureLoop implements Runnable {
     private final UdpImageChannel channel;
     private final Consumer<RuntimeException> onFailure;
     private final long minIntervalNanos;
+    private final CaptureTimings timings;
 
     /** @param encoder the next capture with {@code forced} merged in ({@link TileFrameEncoder#nextForUdp}) */
     UdpCaptureLoop(Function<TileDelivery.Forced, TileFrameEncoder.UdpFrame> encoder, UdpImageChannel channel,
-                   Consumer<RuntimeException> onFailure, Duration minInterval) {
+                   Consumer<RuntimeException> onFailure, Duration minInterval, CaptureTimings timings) {
         this.encoder = Objects.requireNonNull(encoder, "encoder");
         this.channel = Objects.requireNonNull(channel, "channel");
         this.onFailure = Objects.requireNonNull(onFailure, "onFailure");
         this.minIntervalNanos = minInterval.toNanos();
+        this.timings = Objects.requireNonNull(timings, "timings");
     }
 
     @Override
     public void run() {
         try {
             while (!Thread.currentThread().isInterrupted()) {
-                if (!channel.awaitAdmits()) {
+                long waiting = System.nanoTime();
+                boolean open;
+                try {
+                    open = channel.awaitAdmits();
+                } finally {
+                    timings.waited(System.nanoTime() - waiting);
+                }
+                if (!open) {
                     closedUnderneath();
                     return;
                 }
@@ -51,6 +60,7 @@ final class UdpCaptureLoop implements Runnable {
                 TileFrameEncoder.UdpFrame frame;
                 try {
                     Optional<TileDelivery.Forced> admitted = channel.takeForcedIfAdmitted();
+                    timings.waited(System.nanoTime() - started);
                     if (admitted.isEmpty()) {
                         if (channel.isClosed()) {
                             closedUnderneath();
@@ -71,7 +81,12 @@ final class UdpCaptureLoop implements Runnable {
                 }
                 long remaining = minIntervalNanos - (System.nanoTime() - started);
                 if (remaining > 0) {
-                    Thread.sleep(remaining / 1_000_000, (int) (remaining % 1_000_000));
+                    long sleeping = System.nanoTime();
+                    try {
+                        Thread.sleep(remaining / 1_000_000, (int) (remaining % 1_000_000));
+                    } finally {
+                        timings.slept(System.nanoTime() - sleeping);
+                    }
                 }
             }
         } catch (InterruptedException e) {

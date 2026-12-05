@@ -20,25 +20,32 @@ final class TileCaptureLoop implements Runnable {
     private final Consumer<List<TileUpdate>> onFrame;
     private final Consumer<RuntimeException> onFailure;
     private final long minIntervalNanos;
+    private final CaptureTimings timings;
 
     /**
      * @param encoder   the parts of the next frame, empty when nothing changed
      * @param onFrame   receives every non-empty frame; the gate is already taken for its sequence
      */
     TileCaptureLoop(Supplier<List<TileUpdate>> encoder, AckGate gate, Consumer<List<TileUpdate>> onFrame,
-            Consumer<RuntimeException> onFailure, Duration minInterval) {
+            Consumer<RuntimeException> onFailure, Duration minInterval, CaptureTimings timings) {
         this.encoder = Objects.requireNonNull(encoder, "encoder");
         this.gate = Objects.requireNonNull(gate, "gate");
         this.onFrame = Objects.requireNonNull(onFrame, "onFrame");
         this.onFailure = Objects.requireNonNull(onFailure, "onFailure");
         this.minIntervalNanos = minInterval.toNanos();
+        this.timings = Objects.requireNonNull(timings, "timings");
     }
 
     @Override
     public void run() {
         try {
             while (!Thread.currentThread().isInterrupted()) {
-                gate.awaitFree();
+                long waiting = System.nanoTime();
+                try {
+                    gate.awaitFree();
+                } finally {
+                    timings.waited(System.nanoTime() - waiting);
+                }
                 if (gate.isClosed()) {
                     return; // the session ended; no interrupt needed to stop here
                 }
@@ -60,7 +67,12 @@ final class TileCaptureLoop implements Runnable {
                 }
                 long remaining = minIntervalNanos - (System.nanoTime() - started);
                 if (remaining > 0) {
-                    Thread.sleep(remaining / 1_000_000, (int) (remaining % 1_000_000));
+                    long sleeping = System.nanoTime();
+                    try {
+                        Thread.sleep(remaining / 1_000_000, (int) (remaining % 1_000_000));
+                    } finally {
+                        timings.slept(System.nanoTime() - sleeping);
+                    }
                 }
             }
         } catch (InterruptedException e) {

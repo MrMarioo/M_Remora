@@ -136,7 +136,8 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
             case 2, 3 -> {
                 this.gate = new AckGate();
                 this.tileEncoder = new TileFrameEncoder(capturer);
-                yield new TileCaptureLoop(tileEncoder::next, gate, this::tilesReady, this::captureFailed, interval);
+                yield new TileCaptureLoop(tileEncoder::next, gate, this::tilesReady, this::captureFailed, interval,
+                        tileEncoder.timings());
             }
             default -> throw new IllegalArgumentException("Unsupported protocol version " + protocolVersion);
         };
@@ -190,7 +191,7 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
         }
         udpImage = image;
         captureThread = captureThread(new UdpCaptureLoop(tileEncoder::nextForUdp, image, this::captureFailed,
-                captureInterval));
+                captureInterval, tileEncoder.timings()));
         announceAndStart(new TransportState(TransportState.Mode.UDP, tileEncoder.epoch()));
     }
 
@@ -359,7 +360,8 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
         }
         udpImage = image;
         captureThread = captureThread(image == null ? newTcpLoop()
-                : new UdpCaptureLoop(tileEncoder::nextForUdp, image, this::captureFailed, captureInterval));
+                : new UdpCaptureLoop(tileEncoder::nextForUdp, image, this::captureFailed, captureInterval,
+                        tileEncoder.timings()));
         try {
             done.accept(SwitchOutcome.DONE);
         } catch (RuntimeException e) {
@@ -376,7 +378,8 @@ final class AgentSession extends ChannelInboundHandlerAdapter {
     }
 
     private TileCaptureLoop newTcpLoop() {
-        return new TileCaptureLoop(tileEncoder::next, gate, this::tilesReady, this::captureFailed, captureInterval);
+        return new TileCaptureLoop(tileEncoder::next, gate, this::tilesReady, this::captureFailed, captureInterval,
+                tileEncoder.timings());
     }
 
     /** Transport thread: runs {@code task} on the event loop and waits for its result. */
